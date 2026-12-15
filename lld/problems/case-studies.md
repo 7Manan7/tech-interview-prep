@@ -2,6 +2,8 @@
 
 A master-level repository of functional scopes, class structures, architectural design patterns, concurrency controls, and production-ready Java implementations for all 20 high-frequency machine coding interview problems.
 
+**Run an example (JDK 17+):** Copy the entire Java block for one case study into a file named after its public class. For example, save the Parking Lot block as `ParkingLotDemo.java` and run `java ParkingLotDemo.java` from that directory. Each block has a `main` method with sample data and prints its results without external dependencies.
+
 ---
 
 ## 📑 Table of Contents
@@ -31,6 +33,8 @@ A master-level repository of functional scopes, class structures, architectural 
    - [5.3 In-Memory Pub-Sub Broker](#53-in-memory-pub-sub-broker)
    - [5.4 Logger Framework](#54-logger-framework)
    - [5.5 Delayed Job Scheduler](#55-delayed-job-scheduler)
+
+- [Java-specific terms](#java-glossary)
 
 ---
 
@@ -63,6 +67,17 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class ParkingLotDemo {
+
+    public static void main(String[] args) {
+        ParkingLotService lot = new ParkingLotService(new NearestSpotStrategy(), new HourlyFeeStrategy());
+        lot.addSpot(new ParkingSpot("F2-01", 2, VehicleType.CAR));
+        lot.addSpot(new ParkingSpot("F1-01", 1, VehicleType.CAR));
+
+        Vehicle car = new Vehicle("DEMO-123", VehicleType.CAR);
+        ParkingTicket ticket = lot.parkVehicle(car);
+        System.out.println("Assigned spot: " + ticket.spotId());
+        System.out.printf("Exit fee: %.2f%n", lot.exitVehicle(ticket.ticketId(), car.type()));
+    }
 
     public enum VehicleType { MOTORCYCLE, CAR, TRUCK }
 
@@ -179,6 +194,24 @@ public class ParkingLotDemo {
 }
 ```
 
+#### Output
+
+```text
+Assigned spot: F1-01
+Exit fee: 25.00
+```
+
+The exit fee depends on elapsed parking time; this run charged the minimum hourly fee.
+
+#### What the Parking Lot methods do
+
+- `ParkingLotDemo.main(args)` sets up two car spots on different floors, parks a car, and exits using its ticket.
+- `VehicleType` identifies motorcycle, car, or truck. The `Vehicle` record holds the plate and type; `ParkingTicket` holds the ticket ID, spot ID, plate, and entry time.
+- `ParkingSpot` represents one spot. `tryOccupy(vehicle)` first checks the type, then uses an atomic compare-and-set to claim the spot; only one caller can change an available spot to occupied. `vacate()` clears the vehicle and marks the spot available. `isAvailable()` reads the atomic flag; `getSpotId()`, `getSupportedType()`, and `getFloorNumber()` expose the spot's attributes.
+- `ParkingStrategy.findSpot(spots, vehicle)` defines how to choose a candidate. `NearestSpotStrategy` filters compatible, available spots and returns the one on the lowest floor, or an empty result. Choosing a candidate does not reserve it.
+- `FeeStrategy.calculateFee(type, duration)` defines how to price a stay. `HourlyFeeStrategy` applies the vehicle type's rate in whole-hour units calculated from elapsed minutes, with a one-hour minimum.
+- `ParkingLotService.addSpot(spot)` adds a spot to a copy-on-write list and indexes it in a concurrent map. `parkVehicle(vehicle)` selects and attempts to claim one spot, then records a ticket; it does not retry if another caller claims that candidate first. `exitVehicle(ticketId, type)` removes the ticket, rejects a missing ticket, frees the spot, and computes the fee using the supplied type.
+
 ---
 
 ### 1.2 Movie Ticket Booking (BookMyShow)
@@ -203,6 +236,20 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public class BookMyShowDemo {
+
+    public static void main(String[] args) {
+        BookingService booking = new BookingService();
+        String showId = "SHOW-1";
+        List<String> seats = List.of("A1", "A2");
+
+        boolean reserved = booking.selectSeats(showId, seats, "user-1");
+        System.out.println("Reserved " + seats + ": " + reserved);
+        if (reserved) {
+            System.out.println("Conflicting reservation accepted: "
+                + booking.selectSeats(showId, List.of("A2", "A3"), "user-2"));
+            System.out.println("Booking confirmed: " + booking.checkout(showId, seats, "user-1", 30.00));
+        }
+    }
 
     public enum SeatType { SILVER, GOLD, PLATINUM }
     public enum SeatStatus { AVAILABLE, TEMPORARILY_LOCKED, BOOKED }
@@ -297,6 +344,24 @@ public class BookMyShowDemo {
 }
 ```
 
+#### Output
+
+```text
+Reserved [A1, A2]: true
+Conflicting reservation accepted: false
+Booking confirmed: BKG-ccfbe117
+```
+
+The booking ID is randomly generated and changes between runs.
+
+#### What the BookMyShow methods do
+
+- `BookMyShowDemo.main(args)` reserves two seats, shows a conflicting request being rejected, and confirms the original booking.
+- `SeatType` names the pricing tiers and `SeatStatus` names the conceptual states. The `Seat` record stores a seat ID, row, column, and tier. The booking code uses seat IDs directly and infers state from its lock and booking collections rather than storing a `SeatStatus` on each seat.
+- `LockMetadata` stores the lock owner and expiry. `isExpired()` compares that expiry with the current time.
+- `SeatLockManager.acquireSeats(showId, seatIds, userId, ttl)` checks the entire batch for booked seats or unexpired locks owned by other users before writing any locks. `confirmBooking(showId, seatIds, userId)` verifies ownership and expiry for the whole batch, then replaces the locks with permanent bookings. `releaseSeats(showId, seatIds, userId)` removes only locks belonging to that caller. All three methods synchronize on the manager, so validation and mutation cannot interleave on that instance. `showKey(showId, seatId)` scopes a seat to its show. Expiry is checked on access; no background cleanup runs.
+- `BookingService.selectSeats(showId, seatIds, userId)` requests a ten-minute hold. `checkout(showId, seatIds, userId, paymentAmount)` confirms the hold and returns a generated booking ID or throws if confirmation fails. The payment amount is not used by this demo.
+
 ---
 
 ### 1.3 Amazon Locker Management System
@@ -322,6 +387,16 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public class AmazonLockerDemo {
+
+    public static void main(String[] args) {
+        LockerService lockers = new LockerService();
+        lockers.registerCompartment(new Compartment("L1", LockerSize.LARGE));
+        lockers.registerCompartment(new Compartment("M1", LockerSize.MEDIUM));
+
+        LockerTicket ticket = lockers.deposit("PKG-1", LockerSize.MEDIUM);
+        System.out.println("Assigned compartment: " + ticket.compartmentId());
+        System.out.println("Picked up package: " + lockers.pickup(ticket.otpCode()));
+    }
 
     public enum LockerSize {
         SMALL(1), MEDIUM(2), LARGE(3), XLARGE(4);
@@ -423,6 +498,21 @@ public class AmazonLockerDemo {
 }
 ```
 
+#### Output
+
+```text
+Assigned compartment: M1
+Picked up package: PKG-1
+```
+
+#### What the Amazon Locker methods do
+
+- `AmazonLockerDemo.main(args)` deposits a medium package, prints the assigned compartment, and retrieves the package with its issued pickup code.
+- `LockerSize.canFit(packageSize)` compares ranked sizes to see whether the compartment is large enough. `CompartmentStatus` names the available, occupied, and maintenance states.
+- `Compartment` holds one parcel. Its synchronized `depositPackage(packageId)` accepts a package only when available; synchronized `retrievePackage()` returns the stored ID and frees an occupied compartment, or returns `null` otherwise. `getCompartmentId()`, `getSize()`, and `getStatus()` expose its attributes; the status field is volatile.
+- `LockerTicket` records the ticket, compartment, package, pickup code, and expiration time. `isExpired()` checks the expiration against the current time.
+- `LockerService.registerCompartment(compartment)` adds to a copy-on-write list. Synchronized `deposit(packageId, packageSize)` selects the smallest available fit and creates a ticket with a six-digit code and a three-day pickup window. `pickup(otp)` validates the code and expiry, finds the compartment, removes the code, and retrieves the package. The pickup's map lookup and removal are separate operations, and the demo does not implement automatic returns.
+
 ---
 
 ### 1.4 Car Rental System (Zoomcar / Hertz)
@@ -445,6 +535,16 @@ import java.time.temporal.ChronoUnit;
 import java.util.*;
 
 public class CarRentalDemo {
+
+    public static void main(String[] args) {
+        Vehicle car = new Vehicle("CAR-1", "Demo Sedan", VehicleType.SEDAN);
+        RentalPackage pkg = new GpsAddon(new InsuranceAddon(new BaseRental(car.getType())));
+        LocalDate start = LocalDate.of(2026, 7, 1);
+        Reservation reservation = new RentalService().reserve(car, "customer-1", start, start.plusDays(3), pkg);
+
+        System.out.println("Reserved " + reservation.vehicleId() + ": " + pkg.getDescription());
+        System.out.printf("Three-day total: %.2f%n", reservation.totalCost());
+    }
 
     public enum VehicleType { HATCHBACK, SEDAN, SUV, LUXURY }
     public enum VehicleStatus { AVAILABLE, RESERVED, RENTED, MAINTENANCE }
@@ -557,6 +657,21 @@ public class CarRentalDemo {
 }
 ```
 
+#### Output
+
+```text
+Reserved CAR-1: SEDAN Base Rental + Full Insurance + GPS Navigation
+Three-day total: 210.00
+```
+
+#### What the Car Rental methods do
+
+- `CarRentalDemo.main(args)` builds a sedan rental package with insurance and GPS, then reserves the vehicle for three days.
+- `VehicleType` lists rental categories; `VehicleStatus` names lifecycle states. `Vehicle` stores identity, model, type, and status. `getVehicleId()`, `getType()`, and `getStatus()` read its fields. `updateStatus(newStatus)` synchronizes the assignment but does not validate transitions.
+- `RentalPackage` defines `getCostPerDay()` and `getDescription()`. `BaseRental` supplies the rate and description for a vehicle type. `RentalAddonDecorator` holds another package. `InsuranceAddon`, `GpsAddon`, and `ChildSeatAddon` each extend its daily price and description with their own add-on, so several can be stacked.
+- `Reservation` records the reservation ID, vehicle, customer, dates, package, and total cost.
+- `RentalService.reserve(vehicle, customerId, start, end, pkg)` checks availability and a positive day count, marks the vehicle reserved, and returns the calculated reservation. The availability read and synchronized status update are separate; there is no atomic check-and-reserve or date-overlap calendar here.
+
 ---
 
 # 2. State & Workflow Machines
@@ -582,6 +697,17 @@ Design a coin-operated vending machine managing:
 import java.util.*;
 
 public class VendingMachineDemo {
+
+    public static void main(String[] args) {
+        VendingMachine machine = new VendingMachine();
+        machine.getInventory().addItem(new Item("A1", "Granola bar", 40), 1);
+        machine.insertCoin(Coin.QUARTER);
+        machine.insertCoin(Coin.QUARTER);
+        machine.selectItem("A1");
+
+        machine.insertCoin(Coin.DIME);
+        System.out.println("Refunded coins: " + machine.refund());
+    }
 
     public enum Coin {
         PENNY(1), NICKEL(5), DIME(10), QUARTER(25);
@@ -723,6 +849,23 @@ public class VendingMachineDemo {
 }
 ```
 
+#### Output
+
+```text
+Dispensed: Granola bar
+Returning change: 10c
+Refunded coins: [DIME]
+```
+
+#### What the Vending Machine methods do
+
+- `VendingMachineDemo.main(args)` buys one item with change due, then inserts and refunds a separate coin.
+- `Coin.getValue()` returns a denomination in cents. The `Item` record stores the selection code, name, and price in cents. `Inventory.addItem(item, count)` stores an item and sets its stock; `getItem(code)` looks it up, `hasStock(code)` checks for positive stock, and `deductStock(code)` decrements its count.
+- `VendingState` defines `insertCoin`, `selectItem`, `dispense`, and `refund`; `VendingMachine` delegates its public operations to the current state.
+- `IdleState` accepts the first coin and switches to `HasCoinState`. It rejects selection and dispensing and returns an empty refund. `HasCoinState` adds more coins, validates item code, stock, and balance on selection, and switches to `DispensingState` to dispense immediately. A refund from `HasCoinState` resets the balance, returns to idle, and converts the amount to coins; a direct dispense request before selection is rejected.
+- `DispensingState.dispense(machine)` deducts one item, clears the balance and selection, prints the item and any change due, and returns to idle. It rejects coin insertion, selection, and refund while dispensing. There is no separate sold-out state in the snippet.
+- `VendingMachine` owns inventory, balance, and selection. `setState()` swaps the handler; the balance and selection helpers let handlers update the current transaction. `calculateChange(amountInCents)` emits the largest coin denominations first; dispensing prints the change amount rather than tracking a physical coin supply. The state transitions are not synchronized.
+
 ---
 
 ### 2.2 Elevator Control System
@@ -746,6 +889,22 @@ Design a multi-elevator bank control system in a modern high-rise building:
 import java.util.*;
 
 public class ElevatorDemo {
+
+    public static void main(String[] args) {
+        ElevatorCar car1 = new ElevatorCar(1);
+        ElevatorCar car2 = new ElevatorCar(2);
+        ElevatorDispatcher dispatcher = new ElevatorDispatcher(List.of(car1, car2));
+
+        car1.addRequest(7);
+        car1.step();
+        ElevatorCar assigned = dispatcher.dispatchHallCall(5, Direction.DOWN);
+        System.out.println("Assigned elevator: " + assigned.getId());
+        assigned.step();
+        System.out.println("Arrived at floor " + assigned.getCurrentFloor());
+        assigned.addRequest(2);
+        assigned.step();
+        System.out.println("Passenger dropped off at floor " + assigned.getCurrentFloor());
+    }
 
     public enum Direction { UP, DOWN, IDLE }
     public enum DoorState { OPEN, CLOSED }
@@ -838,6 +997,22 @@ public class ElevatorDemo {
 }
 ```
 
+#### Output
+
+```text
+Assigned elevator: 1
+Arrived at floor 5
+Passenger dropped off at floor 2
+```
+
+#### What the Elevator methods do
+
+- `ElevatorDemo.main(args)` positions one car, dispatches a hall call, then adds and serves a passenger's destination.
+- `Direction` names up, down, and idle; `DoorState` names open and closed.
+- `ElevatorCar.addRequest(targetFloor)` opens and closes the door immediately at the current floor or queues the target in the appropriate direction. `step()` serves the next stop in the current direction, then reverses or goes idle when that queue is empty. Both synchronize on the car. `openAndCloseDoor()` simulates a stop by toggling the door state.
+- `ElevatorCar.calculateSuitability(floor, requestedDirection)` scores distance and adds a penalty when a moving car cannot serve the call along its current route; lower is better. `getId()`, `getCurrentFloor()`, and `getDirection()` expose car state. The scoring method and getters do not acquire the car's lock.
+- `ElevatorDispatcher.dispatchHallCall(floor, direction)` scores the available cars, sends the floor to the best-scoring car, and returns it. Dispatch calls serialize on the dispatcher; this is not a shared lock over all car state.
+
 ---
 
 ### 2.3 ATM Cash Dispenser
@@ -858,6 +1033,13 @@ Design a self-service ATM cash dispenser handling:
 import java.util.*;
 
 public class AtmCashDispenserDemo {
+
+    public static void main(String[] args) {
+        AtmService atm = new AtmService();
+        int amount = 180;
+        System.out.println("Withdrawal amount: " + amount);
+        System.out.println("Dispensed notes (denomination=count): " + atm.withdrawCash(amount));
+    }
 
     public static abstract class CashDispenser {
         protected final int denomination;
@@ -927,6 +1109,20 @@ public class AtmCashDispenserDemo {
 }
 ```
 
+#### Output
+
+```text
+Withdrawal amount: 180
+Dispensed notes (denomination=count): {100=1, 50=1, 20=1, 10=1}
+```
+
+#### What the ATM Cash Dispenser methods do
+
+- `AtmCashDispenserDemo.main(args)` withdraws 180 and prints how many notes each denomination supplied.
+- `CashDispenser` represents one cassette. `setNextDispenser(next)` links it to the next cassette. Synchronized `dispense(remainingAmount, dispensedSummary)` consumes as many notes of its denomination as it can use, records the count, and forwards any remainder. If no cassette remains to finish the amount, it throws; earlier deductions are not rolled back.
+- `Dispenser100`, `Dispenser50`, `Dispenser20`, and `Dispenser10` configure their respective denominations. Their constructors take an initial note count and use the shared dispensing logic.
+- `AtmService` links the cassettes in descending denomination order. Synchronized `withdrawCash(amount)` checks for a positive multiple of ten, runs the chain, and returns the breakdown. It serializes withdrawals on the same service; card authentication and account balances are outside this snippet.
+
 ---
 
 ### 2.4 Order Management System (OMS)
@@ -938,7 +1134,7 @@ Design a production order fulfillment engine handling:
 - Event-driven notifications decoupling downstream actions (Inventory Reserve, SMS Confirmation, Analytics Logging).
 
 #### Core Domain Model & Design Patterns
-- **Patterns**: `Rich Enum / State Machine` for transition validation; `Observer` pattern for asynchronous downstream event listeners.
+- **Patterns**: `Rich Enum / State Machine` for transition validation; `Observer` pattern to keep notification logic separate from the order. This demo calls listeners synchronously on the thread that changes the status.
 
 #### Production-Ready Java Implementation
 
@@ -947,6 +1143,17 @@ import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 public class OrderManagementDemo {
+
+    public static void main(String[] args) {
+        Order order = new Order("ORD-1", List.of(new OrderLineItem("SKU-1", 2, 12.50)));
+        order.addListener(new StatusLogListener());
+        order.addListener(new ShippingNotificationListener());
+
+        for (OrderStatus status : List.of(OrderStatus.PAYMENT_PENDING, OrderStatus.PAID,
+                OrderStatus.PACKING, OrderStatus.SHIPPED, OrderStatus.DELIVERED)) {
+            order.transitionTo(status);
+        }
+    }
 
     public enum OrderStatus {
         CREATED {
@@ -979,8 +1186,25 @@ public class OrderManagementDemo {
 
     public record OrderLineItem(String sku, int quantity, double unitPrice) {}
 
+    @FunctionalInterface
     public interface OrderLifecycleListener {
         void onStatusChanged(String orderId, OrderStatus from, OrderStatus to);
+    }
+
+    public static class StatusLogListener implements OrderLifecycleListener {
+        @Override
+        public void onStatusChanged(String orderId, OrderStatus from, OrderStatus to) {
+            System.out.println(orderId + ": " + from + " -> " + to);
+        }
+    }
+
+    public static class ShippingNotificationListener implements OrderLifecycleListener {
+        @Override
+        public void onStatusChanged(String orderId, OrderStatus from, OrderStatus to) {
+            if (to == OrderStatus.SHIPPED) {
+                System.out.println("Customer notification: Order " + orderId + " has shipped.");
+            }
+        }
     }
 
     public static class Order {
@@ -1017,6 +1241,29 @@ public class OrderManagementDemo {
 }
 ```
 
+#### Output
+
+```text
+ORD-1: CREATED -> PAYMENT_PENDING
+ORD-1: PAYMENT_PENDING -> PAID
+ORD-1: PAID -> PACKING
+ORD-1: PACKING -> SHIPPED
+Customer notification: Order ORD-1 has shipped.
+ORD-1: SHIPPED -> DELIVERED
+```
+
+#### What the OMS methods do
+
+- `main(args)` creates an order, registers both listeners, and takes the order from `CREATED` through `DELIVERED`.
+- `OrderStatus.canTransitionTo(next)` answers whether the current status permits the requested next status. Each enum constant supplies its own rule; `CANCELLED` and `REFUNDED` allow no further transitions.
+- `OrderLineItem` is a record. Java provides the constructor and the `sku()`, `quantity()`, and `unitPrice()` accessors.
+- `Order(orderId, items)` creates a `CREATED` order and stores an unmodifiable copy of its line-item list. `getOrderId()` returns its identifier, `getStatus()` returns its current status, and `getItems()` returns that unmodifiable list.
+- `addListener(listener)` registers a callback for future status changes; it does not replay past changes.
+- `transitionTo(newStatus)` locks this order while it validates the change, updates the status, and notifies the registered listeners. An invalid change throws `IllegalStateException` before updating the order or calling any listener.
+- `OrderLifecycleListener.onStatusChanged(orderId, from, to)` is the callback contract: it receives the order ID and the old and new statuses after a successful update. `StatusLogListener` prints every transition. `ShippingNotificationListener` prints a simulated customer notification only when the new status is `SHIPPED`; it does not send a real message.
+
+The callbacks run while the order's lock is held. Keep them short in this example: a slow callback delays the caller, and a callback that throws can prevent later listeners from running even though the status has already changed. See [Java-specific terms](#java-glossary) for the Java syntax and concurrency APIs used here.
+
 ---
 
 # 3. Matching, Ledgers & Marketplaces
@@ -1043,6 +1290,19 @@ Design an expense sharing and ledger tracking platform (like Splitwise):
 import java.util.*;
 
 public class SplitwiseDemo {
+
+    public static void main(String[] args) {
+        ExpenseService expenses = new ExpenseService();
+        expenses.addExpense("Alice", 90.00,
+            List.of(new Split("Alice", 30.00), new Split("Bob", 30.00), new Split("Cara", 30.00)));
+        expenses.addExpense("Bob", 60.00, List.of(new Split("Bob", 20.00), new Split("Cara", 40.00)));
+
+        Map<String, Double> balances = expenses.computeNetBalances();
+        System.out.println("Net balances: " + new TreeMap<>(balances));
+        for (DebtSimplifier.Transaction payment : DebtSimplifier.simplifyDebts(balances)) {
+            System.out.printf("%s pays %s %.2f%n", payment.fromUser(), payment.toUser(), payment.amount());
+        }
+    }
 
     public record User(String userId, String name, String email) {}
 
@@ -1126,6 +1386,21 @@ public class SplitwiseDemo {
 }
 ```
 
+#### Output
+
+```text
+Net balances: {Alice=60.0, Bob=10.0, Cara=-70.0}
+Cara pays Alice 60.00
+Cara pays Bob 10.00
+```
+
+#### What the Splitwise methods do
+
+- `SplitwiseDemo.main(args)` records two expenses with already-calculated shares, prints the net balances, and prints suggested settlement payments.
+- The `User` record describes a user ID, name, and email; the demo passes user IDs directly. `SplitType` names equal, exact, and percentage modes, but the snippet does not calculate shares for those modes. The `Split` record stores a user ID and their calculated share.
+- `ExpenseService.addExpense(paidBy, totalAmount, splits)` synchronizes ledger updates and skips the payer's own split. `adjustBalance(debtor, creditor, amount)` records opposite amounts in the two directions. The method uses the supplied share amounts, not `totalAmount`, to update debts. `computeNetBalances()` sums the ledger into positive creditor and negative debtor totals; it does not take the same lock, so it should not be treated as a consistent snapshot during concurrent updates.
+- `DebtSimplifier.simplifyDebts(netBalances)` matches the largest remaining debtor and creditor with two priority queues, then requeues any unsettled balance. Each `Transaction` record says who pays whom and how much; the method proposes payments without applying them to the expense ledger.
+
 ---
 
 ### 3.2 Ride-Sharing Service (Uber / Lyft)
@@ -1147,6 +1422,17 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public class UberDemo {
+
+    public static void main(String[] args) {
+        RideDispatchService rides = new RideDispatchService(new NearestDriverStrategy());
+        rides.registerDriver(new Driver("driver-1", new Location(40.01, -74.00), 4.8));
+        rides.registerDriver(new Driver("driver-2", new Location(40.04, -74.00), 4.9));
+
+        Location pickup = new Location(40.00, -74.00);
+        Location drop = new Location(40.03, -74.00);
+        Trip trip = rides.requestRide("rider-1", pickup, drop, 1.5);
+        System.out.printf("Assigned driver: %s; fare: %.2f%n", trip.driverId(), trip.fare());
+    }
 
     public record Location(double latitude, double longitude) {
         public double distanceTo(Location other) {
@@ -1241,6 +1527,21 @@ public class UberDemo {
 }
 ```
 
+#### Output
+
+```text
+Assigned driver: driver-1; fare: 17.49
+```
+
+#### What the Ride-Sharing methods do
+
+- `UberDemo.main(args)` registers two drivers, requests a ride, and prints the selected driver's ID and estimated fare.
+- `Location` holds latitude and longitude. `distanceTo(other)` uses a simplified straight-line conversion to kilometers, not road distance. `DriverStatus` names the available, on-trip, and offline states. `Trip` records the trip ID, rider, driver, endpoints, and fare; it does not track trip lifecycle changes.
+- `Driver.tryAssign()` locks the driver while it checks for availability and changes the status to `ON_TRIP`. `getDriverId()`, `getLocation()`, `getRating()`, and `getStatus()` expose driver data; the getters do not take that lock.
+- `DriverMatchingStrategy.match(pickup, availableDrivers)` defines the matching contract. `NearestDriverStrategy` filters for available drivers and chooses the closest, returning an empty result if none match. It does not rank by rating or reserve a driver.
+- `PricingEngine.calculateFare(pickup, drop, surgeMultiplier)` adds a base fare and a per-kilometer charge, then applies surge pricing.
+- `RideDispatchService.registerDriver(driver)` adds a driver to a copy-on-write list. Synchronized `requestRide(riderId, pickup, drop, surge)` selects a candidate, tries to claim that driver, and returns the new trip. It throws if matching or assignment fails rather than retrying another driver.
+
 ---
 
 ### 3.3 Food Delivery System (Swiggy / DoorDash)
@@ -1261,6 +1562,18 @@ import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 public class FoodDeliveryDemo {
+
+    public static void main(String[] args) {
+        FoodOrderFacade foodOrders = new FoodOrderFacade();
+        List<CartItem> cart = List.of(
+            new CartItem(new FoodItem("F1", "Rice bowl", 10.50), 2),
+            new CartItem(new FoodItem("F2", "Iced tea", 3.00), 1)
+        );
+
+        FoodOrderFacade.OrderConfirmation confirmation = foodOrders.placeOrder("customer-1", "restaurant-1", cart);
+        System.out.printf("Order %s assigned to %s; total: %.2f%n",
+            confirmation.orderId(), confirmation.courierId(), confirmation.totalAmount());
+    }
 
     public record FoodItem(String id, String name, double price) {}
     public record CartItem(FoodItem item, int quantity) {}
@@ -1320,6 +1633,23 @@ public class FoodDeliveryDemo {
 }
 ```
 
+#### Output
+
+```text
+Kitchen preparing order ORD-97884e8a for restaurant restaurant-1
+Order ORD-97884e8a assigned to COURIER-2f6e75; total: 24.00
+```
+
+The order and courier IDs are randomly generated and change between runs.
+
+#### What the Food Delivery methods do
+
+- `FoodDeliveryDemo.main(args)` builds a cart, places an order, and prints the total and courier assignment.
+- The `FoodItem` record stores menu item ID, name, and price. The `CartItem` record pairs a menu item with a quantity. The facade's `OrderConfirmation` record carries the order ID, courier ID, and total.
+- `RestaurantService.verifyMenuAvailability(restaurantId, items)` always returns true in this demo. `fireKitchenOrder(restaurantId, orderId, items)` prints a simulated kitchen instruction.
+- `PaymentService.processPayment(customerId, amount)` simulates approval for a positive total. `DeliveryPartnerService.assignNearestCourier(restaurantId)` returns a generated courier ID rather than doing a location search.
+- `FoodOrderFacade.placeOrder(customerId, restaurantId, cart)` checks availability, totals the items, requests payment, sends the kitchen instruction, and assigns a courier. The calls run synchronously; there is no transaction rollback or customer observer callback in the shown code.
+
 ---
 
 ### 3.4 Inventory & Shopping Cart System
@@ -1343,6 +1673,19 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class InventoryCartDemo {
+
+    public static void main(String[] args) {
+        ProductInventory inventory = new ProductInventory("SKU-1", 5);
+        String reservationId = "RES-1";
+        if (inventory.reserve(reservationId, 2, Duration.ofMinutes(10))) {
+            System.out.println("Stock after reservation: " + inventory.getStock());
+            CartPriceCalculator pricing =
+                new FixedCouponDiscountDecorator(new PercentageDiscountDecorator(new BaseCartPrice(), 0.20), 5.00);
+            System.out.printf("Total after 20%% off and a 5.00 voucher: %.2f%n", pricing.calculateTotal(50.00));
+            inventory.commit(reservationId);
+            System.out.println("Stock after checkout: " + inventory.getStock());
+        }
+    }
 
     public static class ProductInventory {
         private final String sku;
@@ -1426,6 +1769,21 @@ public class InventoryCartDemo {
 }
 ```
 
+#### Output
+
+```text
+Stock after reservation: 3
+Total after 20% off and a 5.00 voucher: 35.00
+Stock after checkout: 3
+```
+
+#### What the Inventory and Shopping Cart methods do
+
+- `InventoryCartDemo.main(args)` holds two units, calculates a stacked discount, and commits the reservation.
+- `ProductInventory` tracks stock for one SKU. `reserve(reservationId, quantity, ttl)` checks available stock and attempts an atomic compare-and-set decrement, retrying if another caller changes the count. On success it puts reservation metadata in a concurrent map. Those two updates are separate operations.
+- `ProductInventory.ReservationMetadata` records held quantity and expiry. `isExpired()` compares the expiry with the current time, but no code automatically releases expired holds. `commit(reservationId)` removes the hold without restoring stock; `rollback(reservationId)` removes it and restores the recorded quantity if found. `getStock()` reads the current atomic count.
+- `CartPriceCalculator.calculateTotal(subtotal)` defines the pricing contract. `BaseCartPrice` returns the subtotal unchanged. `PercentageDiscountDecorator` applies a percentage to its wrapped result, and `FixedCouponDiscountDecorator` subtracts a fixed amount from its wrapped result, stopping at zero. The order of wrapping determines which discount applies first.
+
 ---
 
 # 4. Board & Turn-Based Games
@@ -1453,6 +1811,19 @@ import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
 
 public class SnakeAndLadderDemo {
+
+    public static void main(String[] args) {
+        Player alice = new Player("Alice");
+        Player bob = new Player("Bob");
+        Deque<Integer> rolls = new ArrayDeque<>(List.of(3, 4, 5, 6, 5));
+        SnakeAndLadderGame game = new SnakeAndLadderGame(
+            100, List.of(new Jump(3, 90), new Jump(4, 1)), List.of(alice, bob), rolls::removeFirst);
+
+        while (!game.isGameOver()) {
+            game.playTurn();
+            System.out.printf("Positions: Alice=%d, Bob=%d%n", alice.getPosition(), bob.getPosition());
+        }
+    }
 
     public record Jump(int start, int end) {
         public Jump {
@@ -1526,6 +1897,25 @@ public class SnakeAndLadderDemo {
 }
 ```
 
+#### Output
+
+```text
+Positions: Alice=90, Bob=0
+Positions: Alice=90, Bob=1
+Positions: Alice=95, Bob=1
+Positions: Alice=95, Bob=7
+🎉 Player Alice wins the game!
+Positions: Alice=100, Bob=7
+```
+
+#### What the Snake and Ladder methods do
+
+- `SnakeAndLadderDemo.main(args)` uses a scripted sequence of rolls to show both a snake and a ladder, then plays until Alice wins.
+- `Jump` records start and end squares and rejects identical endpoints. `isSnake()` identifies downward jumps; `isLadder()` identifies upward jumps.
+- `Player` stores a name and position starting at zero. `getName()` and `getPosition()` read them; `setPosition(position)` records a move.
+- `DiceStrategy.roll()` defines how to obtain a roll. `StandardDice` supplies a random roll from one to six, but the demo injects `rolls::removeFirst` so the example is repeatable.
+- `SnakeAndLadderGame` indexes jumps by starting square and queues players in turn order. `playTurn()` takes the next player and rolls; an overshoot leaves the player in place, a landing may apply a jump, and reaching the last square declares the winner. Otherwise the player goes to the back of the queue. `isGameOver()` reports whether a winner exists; `getWinner()` returns that player or `null`. The game is driven one turn at a time and does not synchronize its mutable state.
+
 ---
 
 ### 4.2 Chess Game
@@ -1545,6 +1935,21 @@ Design an extensible object-oriented Chess game engine:
 import java.util.*;
 
 public class ChessDemo {
+
+    public static void main(String[] args) {
+        Piece[][] board = new Piece[8][8];
+        Knight knight = new Knight(Color.WHITE);
+        Rook rook = new Rook(Color.BLACK);
+        board[0][1] = knight;
+        board[2][2] = rook;
+
+        MoveCommand move = new MoveCommand(board, new Spot(0, 1), new Spot(2, 2));
+        if (move.execute()) {
+            System.out.println("White knight captured black rook: " + rook.isKilled());
+            move.undo();
+            System.out.println("Black rook restored: " + (board[2][2] == rook && !rook.isKilled()));
+        }
+    }
 
     public enum Color { WHITE, BLACK }
 
@@ -1627,6 +2032,21 @@ public class ChessDemo {
 }
 ```
 
+#### Output
+
+```text
+White knight captured black rook: true
+Black rook restored: true
+```
+
+#### What the Chess methods do
+
+- `ChessDemo.main(args)` places a white knight and black rook, executes a knight capture, and undoes it.
+- `Color` distinguishes the two sides. `Spot` records a row and column; `isValid()` checks whether both coordinates are within the eight-by-eight board.
+- `Piece` stores the color and captured flag, exposed by `getColor()`, `isKilled()`, and `setKilled(killed)`. Its `canMove(start, end, destinationPiece)` contract is implemented by each piece.
+- `Rook.canMove(...)` checks for a shared row or column but does not inspect intervening squares. `Knight.canMove(...)` checks for the two-by-one displacement. Both reject a destination occupied by a friendly piece. These are the only pieces implemented in this snippet.
+- `ChessCommand` defines `execute()` and `undo()`. `MoveCommand.execute()` reads the source, checks the piece rule, marks a captured piece, and updates the two squares. `undo()` reverses a successful move and restores the captured piece and its flag. The command assumes valid coordinates and does not enforce turns, check, or move history.
+
 ---
 
 ### 4.3 Tic-Tac-Toe (N x N Scalable)
@@ -1646,6 +2066,21 @@ Design a generalized N × N Tic-Tac-Toe game engine:
 
 ```java
 public class TicTacToeDemo {
+
+    public static void main(String[] args) {
+        TicTacToeEngine game = new TicTacToeEngine(3);
+        game.makeMove(0, 0, PlayerPiece.X);
+        game.makeMove(1, 0, PlayerPiece.O);
+        game.makeMove(0, 1, PlayerPiece.X);
+        game.makeMove(1, 1, PlayerPiece.O);
+        int result = game.makeMove(0, 2, PlayerPiece.X);
+        System.out.println("Game result: " + switch (result) {
+            case 1 -> "X wins";
+            case 2 -> "O wins";
+            case -1 -> "draw";
+            default -> "in progress";
+        });
+    }
 
     public enum PlayerPiece {
         X(1), O(-1);
@@ -1709,6 +2144,18 @@ public class TicTacToeDemo {
 }
 ```
 
+#### Output
+
+```text
+Game result: X wins
+```
+
+#### What the Tic-Tac-Toe methods do
+
+- `TicTacToeDemo.main(args)` plays five moves on a three-by-three board and translates the returned result into text.
+- `PlayerPiece` represents `X` and `O`; `getValue()` returns plus one or minus one so each move can update the same counters.
+- `TicTacToeEngine(size)` initializes row and column counters and tracks both diagonals. `makeMove(row, col, piece)` rejects moves after the game ends and coordinates outside the board, then updates the relevant counters. It returns 1 for an X win, 2 for an O win, -1 for a draw, or 0 to continue. It checks a fixed number of counters per move. The caller must supply alternating moves on unused squares: the engine does not store occupancy or enforce turn order.
+
 ---
 
 # 5. Core Backend Infrastructure
@@ -1739,6 +2186,19 @@ import java.util.*;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class ThreadSafeLruCache<K, V> {
+
+    public static void main(String[] args) throws InterruptedException {
+        ThreadSafeLruCache<String, String> cache = new ThreadSafeLruCache<>(2);
+        cache.put("a", "Alpha", null);
+        cache.put("b", "Beta", null);
+        System.out.println("Access a: " + cache.get("a"));
+        cache.put("c", "Gamma", null);
+        System.out.println("b after LRU eviction: " + cache.get("b"));
+
+        cache.put("short-lived", "Temporary", Duration.ofMillis(50));
+        Thread.sleep(100);
+        System.out.println("short-lived after TTL: " + cache.get("short-lived"));
+    }
 
     private static class Node<K, V> {
         K key;
@@ -1832,6 +2292,21 @@ public class ThreadSafeLruCache<K, V> {
 }
 ```
 
+#### Output
+
+```text
+Access a: Alpha
+b after LRU eviction: null
+short-lived after TTL: null
+```
+
+#### What the LRU Cache methods do
+
+- `ThreadSafeLruCache.main(args)` makes one entry recently used, shows another being evicted, and shows an expired entry returning no value.
+- `ThreadSafeLruCache<K, V>` combines a key-to-node map with a doubly linked list, putting the most recently used item first. Its constructor sets capacity and links the two sentinel nodes. The private `Node<K, V>` stores key, value, optional expiry, and list links; `isExpired()` checks its timestamp.
+- `get(key)` returns `null` for a missing entry, removes an expired entry, or promotes and returns a current value. `put(key, value, ttl)` updates or inserts a value, evicting the least recently used entry if a new key would exceed capacity. A `null` TTL means no expiry; expired entries are checked lazily by `get`, not by a worker.
+- `addFirst(node)` inserts after the head sentinel, `removeNode(node)` unlinks a node, and `moveToHead(node)` combines the two. Both `get` and `put` hold the write lock because both can change list order, and both release it in `finally`. The code implements LRU, not LFU.
+
 ---
 
 ### 5.2 Rate Limiter (Token Bucket & Sliding Window)
@@ -1853,6 +2328,16 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.locks.ReentrantLock;
 
 public class RateLimiterDemo {
+
+    public static void main(String[] args) {
+        RateLimiter bucket = new TokenBucketRateLimiter(2, 1.0);
+        RateLimiter window = new SlidingWindowLogRateLimiter(2, 1000);
+
+        List<Boolean> bucketResults = List.of(bucket.allowRequest(), bucket.allowRequest(), bucket.allowRequest());
+        List<Boolean> windowResults = List.of(window.allowRequest(), window.allowRequest(), window.allowRequest());
+        System.out.println("Token bucket: " + bucketResults);
+        System.out.println("Sliding window: " + windowResults);
+    }
 
     public interface RateLimiter {
         boolean allowRequest();
@@ -1937,6 +2422,22 @@ public class RateLimiterDemo {
 }
 ```
 
+#### Output
+
+```text
+Token bucket: [true, true, false]
+Sliding window: [true, true, false]
+```
+
+Results depend on elapsed time between requests. This run made all three requests in quick succession.
+
+#### What the Rate Limiter methods do
+
+- `RateLimiterDemo.main(args)` submits three quick requests to each strategy and prints which ones were allowed.
+- `RateLimiter.allowRequest()` defines the shared decision: return true for an accepted request and false for a rejected one.
+- `TokenBucketRateLimiter` starts with a full bucket at the configured capacity. `refill()` adds tokens based on elapsed monotonic time, capped at capacity. `allowRequest()` locks across refill and admission, consuming one token if at least one is available.
+- `SlidingWindowLogRateLimiter` stores accepted request timestamps for the configured window. `allowRequest()` locks while it removes timestamps outside that window, checks the remaining count, and records the timestamp of an accepted request. The lock protects this compound operation even though the queue itself is concurrent.
+
 ---
 
 ### 5.3 In-Memory Pub-Sub Broker
@@ -1954,11 +2455,35 @@ Design a high-throughput, in-memory topic-based publish-subscribe broker (like K
 #### Production-Ready Java Implementation
 
 ```java
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class PubSubBrokerDemo {
+
+    public static void main(String[] args) throws InterruptedException {
+        Topic orders = new Topic("orders");
+        try {
+            ConsumerGroup group = new ConsumerGroup("order-notifications");
+            group.addSubscriber(new Subscriber() {
+                @Override public String getId() { return "subscriber-1"; }
+
+                @Override public void onMessage(Message message) {
+                    System.out.println(getId() + " received: " + message.payload());
+                }
+            });
+            orders.registerConsumerGroup(group);
+            orders.publish(new Message("MSG-1", "Order ORD-1 created", Instant.now()));
+        } finally {
+            orders.dispatcherPool.shutdown();
+        }
+
+        if (!orders.dispatcherPool.awaitTermination(5, TimeUnit.SECONDS)) {
+            orders.dispatcherPool.shutdownNow();
+            throw new IllegalStateException("Timed out waiting for message delivery.");
+        }
+    }
 
     public record Message(String messageId, String payload, Instant timestamp) {}
 
@@ -2019,6 +2544,19 @@ public class PubSubBrokerDemo {
 }
 ```
 
+#### Output
+
+```text
+subscriber-1 received: Order ORD-1 created
+```
+
+#### What the Pub-Sub Broker methods do
+
+- `PubSubBrokerDemo.main(args)` builds a topic with one consumer group and one subscriber, publishes a message, and shuts down and waits for the dispatcher pool.
+- `Message` records the message ID, payload, and timestamp. `Subscriber.getId()` identifies the subscriber; `onMessage(message)` handles delivery. The demo implements both in an anonymous subscriber that prints the payload.
+- `ConsumerGroup` keeps a group ID, a copy-on-write subscriber list, and its own atomic offset. `addSubscriber(subscriber)` adds a recipient; `getSubscribers()`, `getOffset()`, and `getGroupId()` expose dispatch state.
+- `Topic.registerConsumerGroup(group)` indexes a group by ID. `publish(message)` appends to the copy-on-write message log and submits dispatch work for each group without waiting for delivery. `dispatchToGroup(group)` uses compare-and-set to claim the next offset, then uses that offset to select a subscriber in round-robin order. This prevents two workers from claiming the same offset for a group, but does not guarantee callback completion order when several messages are in flight. An offset is advanced even if there are no subscribers.
+
 ---
 
 ### 5.4 Logger Framework
@@ -2041,6 +2579,19 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public class LoggerFrameworkDemo {
+
+    public static void main(String[] args) throws InterruptedException {
+        AsyncLoggerEngine logger = new AsyncLoggerEngine(LogLevel.INFO);
+        try {
+            logger.addSink(new ConsoleSink());
+            logger.log(LogLevel.DEBUG, "This message is below the INFO threshold.");
+            logger.log(LogLevel.INFO, "Order processing started.");
+            logger.log(LogLevel.ERROR, "Sample payment failure.");
+        } finally {
+            logger.shutdown();
+            logger.workerThread.join();
+        }
+    }
 
     public enum LogLevel {
         DEBUG(1), INFO(2), WARN(3), ERROR(4);
@@ -2113,6 +2664,23 @@ public class LoggerFrameworkDemo {
 }
 ```
 
+#### Output
+
+```text
+[2026-12-14T19:42:45.119171379Z] [main] [INFO] - Order processing started.
+[2026-12-14T19:42:45.119312464Z] [main] [ERROR] - Sample payment failure.
+```
+
+Log timestamps change between runs.
+
+#### What the Logger Framework methods do
+
+- `LoggerFrameworkDemo.main(args)` sets an INFO threshold, logs at three levels, then shuts down and joins the worker so accepted messages can flush.
+- `LogLevel.isApplicable(incoming)` checks whether an incoming level meets a threshold. The `LogMessage` record holds level, text, timestamp, and the producing thread's name; `toString()` formats those fields for display.
+- `LogSink.write(message)` defines where an event goes. `ConsoleSink` implements it by printing the formatted message to standard output.
+- `AsyncLoggerEngine` starts a daemon worker at construction. `addSink(sink)` registers a recipient in a copy-on-write list. `log(level, message)` filters below-threshold messages and offers accepted ones to a bounded queue without waiting for space; a full queue drops the event and prints a warning to standard error.
+- `processLogs()` polls the queue on the worker and writes each event to the configured sinks. `shutdown()` sets the volatile running flag to false, so the loop can drain queued work and exit. Shutdown does not itself wait; the demo calls `join()` separately.
+
 ---
 
 ### 5.5 Delayed Job Scheduler
@@ -2137,6 +2705,27 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class DelayedJobSchedulerDemo {
+
+    public static void main(String[] args) throws InterruptedException {
+        DelayedJobScheduler scheduler = new DelayedJobScheduler(2);
+        CountDownLatch completed = new CountDownLatch(1);
+        try {
+            DelayedTask reminder = scheduler.schedule("reminder", () -> System.out.println("Reminder sent"),
+                Duration.ofMinutes(1));
+            System.out.println("Reminder cancelled: " + reminder.cancel());
+
+            scheduler.schedule("confirmation", () -> {
+                System.out.println("Confirmation sent");
+                completed.countDown();
+            }, Duration.ofMillis(100));
+
+            if (!completed.await(5, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Timed out waiting for confirmation.");
+            }
+        } finally {
+            scheduler.shutdown();
+        }
+    }
 
     public static class DelayedTask implements Delayed {
         private final String taskId;
@@ -2212,3 +2801,60 @@ public class DelayedJobSchedulerDemo {
     }
 }
 ```
+
+#### Output
+
+```text
+Reminder cancelled: true
+Confirmation sent
+```
+
+#### What the Delayed Job Scheduler methods do
+
+- `DelayedJobSchedulerDemo.main(args)` cancels a reminder, waits for a separate confirmation job via a latch, and shuts down the scheduler in `finally`.
+- `DelayedTask` wraps a task ID, a `Runnable`, a scheduled time, and an atomic cancellation flag. `cancel()` sets that flag once; `isCancelled()` reads it, and `getTask()` and `getTaskId()` expose the payload and ID. `getDelay(unit)` converts the remaining time into the requested unit; `compareTo(other)` orders tasks by remaining delay for the queue.
+- `DelayedJobScheduler` starts a daemon dispatcher and creates a fixed-size worker pool. `schedule(taskId, task, delay)` computes a run time, enqueues a delayed task, and returns it for cancellation.
+- `pollAndDispatch()` blocks on the delay queue until a task is due, then submits it unless it is marked cancelled. Cancellation does not remove a queued entry immediately or stop work already submitted. `shutdown()` clears the volatile running flag, interrupts the waiting dispatcher, and shuts down the worker pool; it does not wait for worker completion.
+
+---
+
+<a id="java-glossary"></a>
+
+# Java-specific terms
+
+These are Java keywords, conventions, and standard-library APIs used in the examples.
+
+### Language and syntax
+
+- **`public static void main(String[] args)`** is the entry point used by the examples. The launcher can call it without making an instance because it is `static`. `void` means it returns no value, and `args` holds any command-line arguments.
+- **`record`** declares a data carrier. For `record OrderLineItem(String sku, int quantity, double unitPrice) {}`, Java generates a constructor, accessors such as `sku()`, and implementations of `equals`, `hashCode`, and `toString`. The component fields cannot be reassigned, but a referenced object can still be mutable. The case studies use records for line items, tickets, messages, and other values.
+- **`enum`** defines a fixed set of named values. Java enum constants can have associated data, like `QUARTER(25)`, or their own method implementations, like `OrderStatus.CREATED` defining its allowed next statuses.
+- **`static`** makes a field or method belong to the class rather than to an instance. For example, `PricingEngine.calculateFare(...)` does not require a `PricingEngine` object. A `static` nested type, such as `OrderManagementDemo.Order`, does not require an instance of its enclosing type.
+- **`final`** prevents a variable or field from being assigned again. A `final List<OrderLifecycleListener>` field always refers to the same list, but listeners can still be added to that list. In contrast, the OMS item list is unmodifiable because it comes from `List.copyOf`, not because its field is `final`.
+- **Generics and the diamond operator** let the compiler check types such as `List<OrderLineItem>` and `ThreadSafeLruCache<String, String>`. In `List<OrderLifecycleListener> listeners = new CopyOnWriteArrayList<>();`, `<>` tells Java to infer the constructor's type arguments. The `*` in `import java.util.*;` is a package import wildcard, not a generic type argument; it imports accessible types from that package, not from subpackages.
+- **`var`** asks the compiler to infer a local variable's static type. In Splitwise, `var debtor = debtors.poll();` is inferred as `Map.Entry<String, Double>`; it is not dynamically typed.
+- **Arrow-form `switch` expressions** return a value and do not fall through to the next case. The rental example uses `case SEDAN -> 50.0;` to select the daily rate.
+- **Lambdas, method references, and anonymous implementations** provide behavior without a standalone named class. A lambda such as `s -> s.isAvailable()` supplies a one-method callback; a method reference such as `rolls::removeFirst` supplies an existing method that the game calls for each roll. Pub-Sub's `new Subscriber() { ... }` is an anonymous implementation that supplies both subscriber methods.
+- **`@Override` and `@FunctionalInterface`** ask the compiler to check intent. `@Override` checks that a method actually overrides a superclass or interface method. `@FunctionalInterface` checks that an interface has a single abstract method, so `OrderLifecycleListener` can still be implemented with a lambda even though the demo uses named classes.
+- **Checked exceptions and `try/finally`**: Java requires a checked exception such as `InterruptedException` to be caught or declared with `throws`. `IllegalStateException` is unchecked and has no such requirement. The scheduler demo uses `finally` to shut down the worker pool even if waiting for a job is interrupted.
+
+### Collections and common APIs
+
+- **`List.of`, `Map.of`, and `List.copyOf`** create unmodifiable collections. The demos use the first two for fixed example data, and OMS uses `List.copyOf(items)` so later changes to the caller's list do not change the order's items. It does not deep-copy the elements.
+- **Streams and comparators** process collections as a pipeline. For example, parking filters available spots, sorts them with `Comparator.comparingInt(ParkingSpot::getFloorNumber)`, and picks the first match. Calling `stream()` does not itself start worker threads.
+- **`Optional<T>`** represents a result that may be missing rather than returning `null` directly. Parking and ride matching return an empty `Optional` if no spot or driver matches.
+- **`java.time`** supplies `Instant` for a point in time, `Duration` for an elapsed amount of time, and `LocalDate` for a calendar date without a time or time zone. Lockers combine an `Instant` and a `Duration` to set an expiry; rentals use `LocalDate` and `ChronoUnit.DAYS.between` to count rental days.
+
+### Threads and concurrency
+
+- **`synchronized`** acquires a Java monitor lock. An instance method like `Order.transitionTo` locks that particular order, so two threads cannot run that method on the same order simultaneously. Releasing and then acquiring the same monitor also lets the next holder see the earlier holder's writes. This guarantee does not automatically extend to getters that do not take the lock.
+- **`volatile`** makes writes to a field visible to other threads that read that field without taking a lock. The logger and scheduler use a `volatile boolean running` so a worker can observe shutdown. `volatile` does not make multi-step updates, such as incrementing a counter, atomic.
+- **`AtomicBoolean`, `AtomicInteger`, and `AtomicLong`** support atomic operations on one value. `compareAndSet(expected, replacement)` updates the value only if it still equals the expected value. Parking uses it to claim an empty spot, inventory uses it to update stock, and Pub-Sub uses it to advance a consumer offset.
+- **`ConcurrentHashMap`** supports concurrent access to a map, as with the parking ticket index. Using it does not make a series of map calls atomic as a group; BookMyShow still synchronizes its batch seat reservation.
+- **`CopyOnWriteArrayList`** copies its backing array on mutation, so an iterator sees a stable snapshot. OMS uses it for a listener list that is read on each status update and changes less frequently.
+- **`ReentrantLock` and `ReentrantReadWriteLock`** are explicit locks. A thread can reacquire a reentrant lock it already holds; every acquisition still requires a matching release. The rate limiter uses `lock()` and `unlock()` in a `try/finally` pattern. A read/write lock has separate shared-read and exclusive-write modes; even the LRU cache's `get` needs the write lock because it changes the access order.
+- **`ConcurrentLinkedQueue`, `BlockingQueue`, and `DelayQueue`** serve different purposes. The rate limiter's `ConcurrentLinkedQueue` stores request timestamps without queue operations waiting for an item. The logger uses a bounded `ArrayBlockingQueue` and timed `poll` to wait briefly for log entries. The scheduler's `DelayQueue.take()` waits until a task's delay has elapsed.
+- **`Thread`, daemon threads, and interruption**: `start()` starts work on a separate thread, `join()` waits for it to finish, and `interrupt()` requests that the thread stop waiting or otherwise respond; it does not forcibly kill the thread. Daemon threads do not keep the JVM alive by themselves, so the logger demo joins its daemon worker to let it flush.
+- **`ExecutorService` and `Executors`** let the Pub-Sub broker and delayed scheduler submit jobs to worker pools. `shutdown()` rejects new work while letting submitted jobs finish; `awaitTermination` can wait for that to happen.
+- **`CountDownLatch` and `TimeUnit`**: The scheduler demo waits on a latch with a count of one until the task calls `countDown()`. Its timed wait names the unit explicitly with `TimeUnit.SECONDS`.
+- **`ThreadLocalRandom` and `SecureRandom`** serve different purposes. Snake and Ladder uses `ThreadLocalRandom.current()` for game rolls. The locker example uses `SecureRandom`, which is designed for unpredictable values, to generate pickup codes.
