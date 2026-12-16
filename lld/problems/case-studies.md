@@ -34,6 +34,7 @@ A master-level repository of functional scopes, class structures, architectural 
    - [5.4 Logger Framework](#54-logger-framework)
    - [5.5 Delayed Job Scheduler](#55-delayed-job-scheduler)
 
+- [Implementation audit](#implementation-audit)
 - [Java-specific terms](#java-glossary)
 
 ---
@@ -75,8 +76,22 @@ public class ParkingLotDemo {
 
         Vehicle car = new Vehicle("DEMO-123", VehicleType.CAR);
         ParkingTicket ticket = lot.parkVehicle(car);
+        System.out.println("Parked plate: " + lot.parkedVehicle(ticket.spotId()).orElseThrow().licensePlate());
+        CATALOG.addSpot(new ParkingSpot("FIRST", 2, VehicleType.CAR));
+        CATALOG.addSpot(new ParkingSpot("SECOND", 1, VehicleType.CAR));
+        Vehicle catalogCar = new Vehicle("DEMO-456", VehicleType.CAR);
+        System.out.println("Catalog first available: " + CATALOG.parkVehicle(catalogCar).spotId());
         System.out.println("Assigned spot: " + ticket.spotId());
         System.out.printf("Exit fee: %.2f%n", lot.exitVehicle(ticket.ticketId(), car.type()));
+    }
+
+    public static final ParkingLotService CATALOG =
+        new ParkingLotService(new FirstAvailableStrategy(), new HourlyFeeStrategy());
+
+    public static class FirstAvailableStrategy implements ParkingStrategy {
+        public Optional<ParkingSpot> findSpot(List<ParkingSpot> spots, Vehicle vehicle) {
+            return spots.stream().filter(s -> s.getSupportedType() == vehicle.type() && s.isAvailable()).findFirst();
+        }
     }
 
     public enum VehicleType { MOTORCYCLE, CAR, TRUCK }
@@ -180,6 +195,10 @@ public class ParkingLotDemo {
             return ticket;
         }
 
+        public Optional<Vehicle> parkedVehicle(String spotId) {
+            return Optional.ofNullable(spotIndex.get(spotId)).map(spot -> spot.currentVehicle);
+        }
+
         public double exitVehicle(String ticketId, VehicleType type) {
             ParkingTicket ticket = activeTickets.remove(ticketId);
             if (ticket == null) throw new IllegalArgumentException("Invalid ticket ID: " + ticketId);
@@ -197,6 +216,8 @@ public class ParkingLotDemo {
 #### Output
 
 ```text
+Parked plate: DEMO-123
+Catalog first available: FIRST
 Assigned spot: F1-01
 Exit fee: 25.00
 ```
@@ -205,12 +226,10 @@ The exit fee depends on elapsed parking time; this run charged the minimum hourl
 
 #### What the Parking Lot methods do
 
-- `ParkingLotDemo.main(args)` sets up two car spots on different floors, parks a car, and exits using its ticket.
-- `VehicleType` identifies motorcycle, car, or truck. The `Vehicle` record holds the plate and type; `ParkingTicket` holds the ticket ID, spot ID, plate, and entry time.
-- `ParkingSpot` represents one spot. `tryOccupy(vehicle)` first checks the type, then uses an atomic compare-and-set to claim the spot; only one caller can change an available spot to occupied. `vacate()` clears the vehicle and marks the spot available. `isAvailable()` reads the atomic flag; `getSpotId()`, `getSupportedType()`, and `getFloorNumber()` expose the spot's attributes.
-- `ParkingStrategy.findSpot(spots, vehicle)` defines how to choose a candidate. `NearestSpotStrategy` filters compatible, available spots and returns the one on the lowest floor, or an empty result. Choosing a candidate does not reserve it.
-- `FeeStrategy.calculateFee(type, duration)` defines how to price a stay. `HourlyFeeStrategy` applies the vehicle type's rate in whole-hour units calculated from elapsed minutes, with a one-hour minimum.
-- `ParkingLotService.addSpot(spot)` adds a spot to a copy-on-write list and indexes it in a concurrent map. `parkVehicle(vehicle)` selects and attempts to claim one spot, then records a ticket; it does not retry if another caller claims that candidate first. `exitVehicle(ticketId, type)` removes the ticket, rejects a missing ticket, frees the spot, and computes the fee using the supplied type.
+- `ParkingLotDemo.main(args)` compares nearest-floor parking with the singleton `CATALOG`, which uses `FirstAvailableStrategy`, and prints the parked vehicle's plate.
+- `VehicleType`, `Vehicle`, and `ParkingTicket` represent the compatibility category, the vehicle, and the ticket respectively. `ParkingSpot.tryOccupy()` checks type and claims the spot with compare-and-set; `vacate()` clears the vehicle and frees the spot. Spot getters expose identity, floor, type, and availability.
+- `ParkingStrategy.findSpot()` selects a candidate without claiming it. `NearestSpotStrategy` chooses the lowest compatible floor; `FirstAvailableStrategy` chooses the first compatible open spot in registration order. `FeeStrategy.calculateFee()` is implemented by `HourlyFeeStrategy` with vehicle-specific rates and a one-hour minimum.
+- `ParkingLotService.addSpot()` updates the list and index. `parkVehicle()` claims a spot and issues a ticket; `parkedVehicle()` reads the spot's current vehicle. `exitVehicle()` consumes the ticket, frees the spot, and prices the stay. A candidate lost to a concurrent caller is not retried.
 
 ---
 
@@ -238,20 +257,53 @@ import java.util.concurrent.*;
 public class BookMyShowDemo {
 
     public static void main(String[] args) {
-        BookingService booking = new BookingService();
+        try (BookingService booking = new BookingService(Duration.ofMinutes(10))) {
+            runBooking(booking);
+        }
+        try (BookingService booking = new BookingService(Duration.ZERO)) {
+            booking.registerShow("PREVIEW", List.of(new Seat("P1", 1, 1, SeatType.PLATINUM)));
+            System.out.println("Platinum seat quote: " + booking.quote("PREVIEW", List.of("P1")));
+            booking.selectSeats("PREVIEW", List.of("P1"), "user-1");
+            System.out.println("Background holds removed: " + booking.expired.get(5, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        } catch (ExecutionException | TimeoutException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static void runBooking(BookingService booking) {
         String showId = "SHOW-1";
+        booking.registerShow(showId, List.of(new Seat("A1", 1, 1, SeatType.SILVER),
+            new Seat("A2", 1, 2, SeatType.GOLD), new Seat("A3", 1, 3, SeatType.PLATINUM)));
         List<String> seats = List.of("A1", "A2");
+            System.out.println("Silver + Gold quote: " + booking.quote(showId, seats));
+        System.out.println("Available seat: " + booking.status(showId, "A1"));
+        booking.fund("user-1", 40);
 
         boolean reserved = booking.selectSeats(showId, seats, "user-1");
         System.out.println("Reserved " + seats + ": " + reserved);
         if (reserved) {
+            System.out.println("Held seat: " + booking.status(showId, "A1"));
+            try {
+                booking.checkout(showId, seats, "user-1", 1);
+            } catch (IllegalArgumentException e) {
+                System.out.println(e.getMessage());
+            }
             System.out.println("Conflicting reservation accepted: "
                 + booking.selectSeats(showId, List.of("A2", "A3"), "user-2"));
             System.out.println("Booking confirmed: " + booking.checkout(showId, seats, "user-1", 30.00));
+            System.out.println("Confirmed seat: " + booking.status(showId, "A1"));
+            System.out.println("Wallet balance: " + booking.balance("user-1"));
         }
     }
 
-    public enum SeatType { SILVER, GOLD, PLATINUM }
+    public enum SeatType {
+        SILVER(10), GOLD(20), PLATINUM(30);
+        private final int price;
+        SeatType(int price) { this.price = price; }
+    }
     public enum SeatStatus { AVAILABLE, TEMPORARILY_LOCKED, BOOKED }
 
     public record Seat(String seatId, int row, int col, SeatType type) {}
@@ -320,24 +372,87 @@ public class BookMyShowDemo {
             }
         }
 
+        public synchronized int removeExpired() {
+            int before = seatLocks.size();
+            seatLocks.values().removeIf(LockMetadata::isExpired);
+            return before - seatLocks.size();
+        }
+
+        public synchronized SeatStatus status(String showId, String seatId) {
+            String key = showKey(showId, seatId);
+            if (permanentlyBookedSeats.contains(key)) return SeatStatus.BOOKED;
+            LockMetadata lock = seatLocks.get(key);
+            return lock != null && !lock.isExpired() ? SeatStatus.TEMPORARILY_LOCKED : SeatStatus.AVAILABLE;
+        }
+
         private String showKey(String showId, String seatId) {
             return showId + ":" + seatId;
         }
     }
 
-    public static class BookingService {
+    public static class BookingService implements AutoCloseable {
         private final SeatLockManager lockManager = new SeatLockManager();
-        private static final Duration LOCK_TTL = Duration.ofMinutes(10);
+        private final Duration lockTtl;
+        private final Map<String, Map<String, Seat>> shows = new ConcurrentHashMap<>();
+        private final Map<String, Integer> wallets = new HashMap<>();
+        private final ScheduledExecutorService cleaner = Executors.newSingleThreadScheduledExecutor();
+        private final CompletableFuture<Integer> expired = new CompletableFuture<>();
 
-        public boolean selectSeats(String showId, List<String> seatIds, String userId) {
-            return lockManager.acquireSeats(showId, seatIds, userId, LOCK_TTL);
+        public BookingService(Duration lockTtl) {
+            this.lockTtl = lockTtl;
+            cleaner.scheduleWithFixedDelay(() -> {
+                int removed = lockManager.removeExpired();
+                if (removed > 0) expired.complete(removed);
+            }, 25, 25, TimeUnit.MILLISECONDS);
         }
 
-        public String checkout(String showId, List<String> seatIds, String userId, double paymentAmount) {
+        public void registerShow(String showId, List<Seat> seats) {
+            Map<String, Seat> catalog = new HashMap<>();
+            for (Seat seat : seats) {
+                if (catalog.putIfAbsent(seat.seatId(), seat) != null) throw new IllegalArgumentException("Duplicate seat.");
+            }
+            if (shows.putIfAbsent(showId, Map.copyOf(catalog)) != null) throw new IllegalArgumentException("Duplicate show.");
+        }
+
+        public int quote(String showId, List<String> seatIds) {
+            Map<String, Seat> seats = shows.getOrDefault(showId, Map.of());
+            if (seatIds.isEmpty() || new HashSet<>(seatIds).size() != seatIds.size() || !seats.keySet().containsAll(seatIds)) {
+                throw new IllegalArgumentException("Select distinct seats registered for this show.");
+            }
+            return seatIds.stream().mapToInt(id -> seats.get(id).type().price).sum();
+        }
+
+        public SeatStatus status(String showId, String seatId) {
+            quote(showId, List.of(seatId));
+            return lockManager.status(showId, seatId);
+        }
+
+        @Override public void close() { cleaner.shutdownNow(); }
+
+        public boolean selectSeats(String showId, List<String> seatIds, String userId) {
+            quote(showId, seatIds);
+            return lockManager.acquireSeats(showId, seatIds, userId, lockTtl);
+        }
+
+        public synchronized void fund(String userId, int amount) {
+            if (amount <= 0) throw new IllegalArgumentException("Funding must be positive.");
+            wallets.merge(userId, amount, Math::addExact);
+        }
+
+        public synchronized int balance(String userId) { return wallets.getOrDefault(userId, 0); }
+
+        public synchronized String checkout(String showId, List<String> seatIds, String userId, double paymentAmount) {
+            int price = quote(showId, seatIds);
+            if (paymentAmount != price) {
+                throw new IllegalArgumentException("Payment must match the seat quote.");
+            }
+            int balance = balance(userId);
+            if (balance < price) throw new IllegalStateException("Insufficient wallet balance.");
             boolean confirmed = lockManager.confirmBooking(showId, seatIds, userId);
             if (!confirmed) {
                 throw new IllegalStateException("Seat reservation expired or unavailable.");
             }
+            wallets.put(userId, balance - price);
             return "BKG-" + UUID.randomUUID().toString().substring(0, 8);
         }
     }
@@ -347,20 +462,27 @@ public class BookMyShowDemo {
 #### Output
 
 ```text
+Silver + Gold quote: 30
+Available seat: AVAILABLE
 Reserved [A1, A2]: true
+Held seat: TEMPORARILY_LOCKED
+Payment must match the seat quote.
 Conflicting reservation accepted: false
-Booking confirmed: BKG-ccfbe117
+Booking confirmed: BKG-c9ed9530
+Confirmed seat: BOOKED
+Wallet balance: 10
+Platinum seat quote: 30
+Background holds removed: 1
 ```
 
 The booking ID is randomly generated and changes between runs.
 
 #### What the BookMyShow methods do
 
-- `BookMyShowDemo.main(args)` reserves two seats, shows a conflicting request being rejected, and confirms the original booking.
-- `SeatType` names the pricing tiers and `SeatStatus` names the conceptual states. The `Seat` record stores a seat ID, row, column, and tier. The booking code uses seat IDs directly and infers state from its lock and booking collections rather than storing a `SeatStatus` on each seat.
-- `LockMetadata` stores the lock owner and expiry. `isExpired()` compares that expiry with the current time.
-- `SeatLockManager.acquireSeats(showId, seatIds, userId, ttl)` checks the entire batch for booked seats or unexpired locks owned by other users before writing any locks. `confirmBooking(showId, seatIds, userId)` verifies ownership and expiry for the whole batch, then replaces the locks with permanent bookings. `releaseSeats(showId, seatIds, userId)` removes only locks belonging to that caller. All three methods synchronize on the manager, so validation and mutation cannot interleave on that instance. `showKey(showId, seatId)` scopes a seat to its show. Expiry is checked on access; no background cleanup runs.
-- `BookingService.selectSeats(showId, seatIds, userId)` requests a ten-minute hold. `checkout(showId, seatIds, userId, paymentAmount)` confirms the hold and returns a generated booking ID or throws if confirmation fails. The payment amount is not used by this demo.
+- `BookMyShowDemo.main(args)` exercises available, held, and booked status, rejects a conflicting hold and incorrect payment, checks the wallet debit, and waits for a short-lived hold to be removed by the background worker.
+- `Seat` stores the seat identifier and coordinates with a `SeatType` price; `SeatStatus` distinguishes available, held, and booked. `LockMetadata.isExpired()` compares the hold deadline with the clock.
+- `SeatLockManager.acquireSeats()`, `confirmBooking()`, and `releaseSeats()` act on whole batches under the manager lock; `showKey()` scopes a seat to its show. `status()` derives state from the managed collections. `removeExpired()` physically removes expired holds under that same lock.
+- `BookingService.registerShow()` creates a seat catalog; `quote()` validates distinct registered seats and sums their tier prices. `selectSeats()` requests a hold and `status()` validates and exposes the manager's state. `fund()` and `balance()` manage demo wallets. Synchronized `checkout()` validates the quote and balance, confirms the hold, and debits only a successful booking. `close()` stops the cleanup executor.
 
 ---
 
@@ -389,13 +511,26 @@ import java.util.concurrent.*;
 public class AmazonLockerDemo {
 
     public static void main(String[] args) {
-        LockerService lockers = new LockerService();
+        try (LockerService lockers = new LockerService()) {
+            runDemo(lockers);
+        }
+    }
+
+    private static void runDemo(LockerService lockers) {
+        lockers.addListener((ticket, returned) ->
+            System.out.println((returned ? "Returned to depot: " : "Deposited: ") + ticket.packageId()));
         lockers.registerCompartment(new Compartment("L1", LockerSize.LARGE));
-        lockers.registerCompartment(new Compartment("M1", LockerSize.MEDIUM));
+        Compartment medium = new Compartment("M1", LockerSize.MEDIUM);
+        lockers.registerCompartment(medium);
+        medium.setMaintenance(true);
+        System.out.println("Compartment status: " + medium.getStatus());
+        medium.setMaintenance(false);
 
         LockerTicket ticket = lockers.deposit("PKG-1", LockerSize.MEDIUM);
         System.out.println("Assigned compartment: " + ticket.compartmentId());
         System.out.println("Picked up package: " + lockers.pickup(ticket.otpCode()));
+        lockers.deposit("PKG-2", LockerSize.MEDIUM, Duration.ZERO);
+        System.out.println("Depot queue: " + lockers.awaitReturn());
     }
 
     public enum LockerSize {
@@ -437,6 +572,11 @@ public class AmazonLockerDemo {
             return pkg;
         }
 
+        public synchronized void setMaintenance(boolean maintenance) {
+            if (status == CompartmentStatus.OCCUPIED) throw new IllegalStateException("Compartment occupied.");
+            status = maintenance ? CompartmentStatus.MAINTENANCE : CompartmentStatus.AVAILABLE;
+        }
+
         public String getCompartmentId() { return compartmentId; }
         public LockerSize getSize() { return size; }
         public CompartmentStatus getStatus() { return status; }
@@ -452,7 +592,29 @@ public class AmazonLockerDemo {
         public boolean isExpired() { return Instant.now().isAfter(expiresAt); }
     }
 
-    public static class LockerService {
+    public interface LockerListener {
+        void onEvent(LockerTicket ticket, boolean returned);
+    }
+
+    public static class LockerService implements AutoCloseable {
+        private final List<LockerListener> listeners = new CopyOnWriteArrayList<>();
+        private final ScheduledExecutorService returns = Executors.newSingleThreadScheduledExecutor();
+        private final BlockingQueue<String> depot = new LinkedBlockingQueue<>();
+
+        public void addListener(LockerListener listener) { listeners.add(listener); }
+
+        public String awaitReturn() {
+            try {
+                String parcel = depot.poll(5, TimeUnit.SECONDS);
+                if (parcel == null) throw new IllegalStateException("Depot return timed out.");
+                return parcel;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }
+
+        @Override public void close() { returns.shutdownNow(); }
         private final List<Compartment> compartments = new CopyOnWriteArrayList<>();
         private final Map<String, LockerTicket> activeByOtp = new ConcurrentHashMap<>();
         private final SecureRandom random = new SecureRandom();
@@ -461,25 +623,44 @@ public class AmazonLockerDemo {
             compartments.add(compartment);
         }
 
-        public synchronized LockerTicket deposit(String packageId, LockerSize packageSize) {
+        public LockerTicket deposit(String packageId, LockerSize packageSize) {
+            return deposit(packageId, packageSize, Duration.ofDays(3));
+        }
+
+        public synchronized LockerTicket deposit(String packageId, LockerSize packageSize, Duration window) {
             // Find smallest available compartment that accommodates packageSize
             Compartment target = compartments.stream()
                 .filter(c -> c.getStatus() == CompartmentStatus.AVAILABLE && c.getSize().canFit(packageSize))
                 .min(Comparator.comparing(Compartment::getSize))
                 .orElseThrow(() -> new IllegalStateException("No compartment available for size: " + packageSize));
 
-            target.depositPackage(packageId);
+            if (!target.depositPackage(packageId)) throw new IllegalStateException("Compartment unavailable.");
 
-            String otp = String.format("%06d", random.nextInt(1_000_000));
-            Instant expiry = Instant.now().plus(Duration.ofDays(3));
+            String otp;
+            do {
+                otp = String.format("%06d", random.nextInt(1_000_000));
+            } while (activeByOtp.containsKey(otp));
+            Instant expiry = Instant.now().plus(window);
             String ticketId = "LCK-" + UUID.randomUUID().toString().substring(0, 8);
 
             LockerTicket ticket = new LockerTicket(ticketId, target.getCompartmentId(), packageId, otp, expiry);
             activeByOtp.put(otp, ticket);
+            returns.schedule(() -> returnToDepot(ticket, target), window.toNanos(), TimeUnit.NANOSECONDS);
+            for (LockerListener listener : listeners) listener.onEvent(ticket, false);
             return ticket;
         }
 
-        public String pickup(String otp) {
+        private synchronized void returnToDepot(LockerTicket ticket, Compartment compartment) {
+            if (!activeByOtp.remove(ticket.otpCode(), ticket)) return;
+            String parcel = compartment.retrievePackage();
+            try {
+                for (LockerListener listener : listeners) listener.onEvent(ticket, true);
+            } finally {
+                depot.add(parcel);
+            }
+        }
+
+        public synchronized String pickup(String otp) {
             LockerTicket ticket = activeByOtp.get(otp);
             if (ticket == null) throw new IllegalArgumentException("Invalid OTP code.");
             if (ticket.isExpired()) {
@@ -501,17 +682,21 @@ public class AmazonLockerDemo {
 #### Output
 
 ```text
+Compartment status: MAINTENANCE
+Deposited: PKG-1
 Assigned compartment: M1
 Picked up package: PKG-1
+Deposited: PKG-2
+Returned to depot: PKG-2
+Depot queue: PKG-2
 ```
 
 #### What the Amazon Locker methods do
 
-- `AmazonLockerDemo.main(args)` deposits a medium package, prints the assigned compartment, and retrieves the package with its issued pickup code.
-- `LockerSize.canFit(packageSize)` compares ranked sizes to see whether the compartment is large enough. `CompartmentStatus` names the available, occupied, and maintenance states.
-- `Compartment` holds one parcel. Its synchronized `depositPackage(packageId)` accepts a package only when available; synchronized `retrievePackage()` returns the stored ID and frees an occupied compartment, or returns `null` otherwise. `getCompartmentId()`, `getSize()`, and `getStatus()` expose its attributes; the status field is volatile.
-- `LockerTicket` records the ticket, compartment, package, pickup code, and expiration time. `isExpired()` checks the expiration against the current time.
-- `LockerService.registerCompartment(compartment)` adds to a copy-on-write list. Synchronized `deposit(packageId, packageSize)` selects the smallest available fit and creates a ticket with a six-digit code and a three-day pickup window. `pickup(otp)` validates the code and expiry, finds the compartment, removes the code, and retrieves the package. The pickup's map lookup and removal are separate operations, and the demo does not implement automatic returns.
+- `AmazonLockerDemo.main(args)` toggles maintenance, picks up one parcel, and waits for another to expire and enter the simulated depot queue.
+- `LockerSize.canFit()` compares ranked sizes. `CompartmentStatus` distinguishes available, occupied, and maintenance. `Compartment.depositPackage()` and `retrievePackage()` lock the compartment while changing occupancy; `setMaintenance()` cannot take an occupied compartment out of service. The getters expose ID, size, and current status.
+- `LockerTicket` carries the assigned compartment, parcel ID, pickup code, and deadline. `isExpired()` checks that deadline.
+- `LockerService.registerCompartment()` and `addListener()` register compartments and callbacks. `deposit()` chooses the best fit, issues a code, schedules a return, and calls `LockerListener.onEvent()`; the default window is three days. `pickup()` and `returnToDepot()` share the service lock so only one can consume the ticket. `awaitReturn()` reads a parcel ID from the simulated depot queue; `close()` stops the worker.
 
 ---
 
@@ -538,9 +723,22 @@ public class CarRentalDemo {
 
     public static void main(String[] args) {
         Vehicle car = new Vehicle("CAR-1", "Demo Sedan", VehicleType.SEDAN);
-        RentalPackage pkg = new GpsAddon(new InsuranceAddon(new BaseRental(car.getType())));
+        RentalPackage pkg = new RoadsideAddon(new ChildSeatAddon(new GpsAddon(new InsuranceAddon(new BaseRental(car.getType())))));
         LocalDate start = LocalDate.of(2026, 7, 1);
-        Reservation reservation = new RentalService().reserve(car, "customer-1", start, start.plusDays(3), pkg);
+        RentalService rentals = new RentalService();
+        Reservation reservation = rentals.reserve(car, "customer-1", start, start.plusDays(3), pkg);
+        try {
+            rentals.reserve(car, "customer-2", start.plusDays(2), start.plusDays(4), pkg);
+        } catch (IllegalStateException e) {
+            System.out.println(e.getMessage());
+        }
+        rentals.reserve(car, "customer-2", start.plusDays(3), start.plusDays(4), pkg);
+        rentals.pickUp(car, reservation, start);
+        System.out.println(car.getModel() + " status: " + car.getStatus());
+        car.updateStatus(VehicleStatus.AVAILABLE);
+        car.updateStatus(VehicleStatus.MAINTENANCE);
+        System.out.println("After return: " + car.getStatus());
+        car.updateStatus(VehicleStatus.AVAILABLE);
 
         System.out.println("Reserved " + reservation.vehicleId() + ": " + pkg.getDescription());
         System.out.printf("Three-day total: %.2f%n", reservation.totalCost());
@@ -562,12 +760,19 @@ public class CarRentalDemo {
         }
 
         public synchronized void updateStatus(VehicleStatus newStatus) {
+            boolean allowed = switch (status) {
+                case AVAILABLE -> newStatus == VehicleStatus.RESERVED || newStatus == VehicleStatus.MAINTENANCE;
+                case RESERVED -> newStatus == VehicleStatus.RENTED || newStatus == VehicleStatus.AVAILABLE;
+                case RENTED, MAINTENANCE -> newStatus == VehicleStatus.AVAILABLE;
+            };
+            if (!allowed) throw new IllegalStateException("Invalid vehicle status transition.");
             this.status = newStatus;
         }
 
         public String getVehicleId() { return vehicleId; }
         public VehicleType getType() { return type; }
-        public VehicleStatus getStatus() { return status; }
+        public String getModel() { return model; }
+        public synchronized VehicleStatus getStatus() { return status; }
     }
 
     // Decorator Pattern for Stackable Add-on Pricing
@@ -622,6 +827,12 @@ public class CarRentalDemo {
         @Override public String getDescription() { return wrapped.getDescription() + " + Child Safety Seat"; }
     }
 
+    public static class RoadsideAddon extends RentalAddonDecorator {
+        public RoadsideAddon(RentalPackage wrapped) { super(wrapped); }
+        @Override public double getCostPerDay() { return wrapped.getCostPerDay() + 7.0; }
+        @Override public String getDescription() { return wrapped.getDescription() + " + Roadside Assistance"; }
+    }
+
     public record Reservation(
         String reservationId,
         String vehicleId,
@@ -633,17 +844,32 @@ public class CarRentalDemo {
     ) {}
 
     public static class RentalService {
-        public Reservation reserve(Vehicle vehicle, String customerId, LocalDate start, LocalDate end, RentalPackage pkg) {
-            if (vehicle.getStatus() != VehicleStatus.AVAILABLE) {
+        private final Map<String, List<Reservation>> calendar = new HashMap<>();
+
+        public synchronized void pickUp(Vehicle vehicle, Reservation reservation, LocalDate date) {
+            if (!calendar.getOrDefault(vehicle.getVehicleId(), List.of()).contains(reservation)
+                    || date.isBefore(reservation.startDate()) || !date.isBefore(reservation.endDate())) {
+                throw new IllegalArgumentException("No reservation for this pickup date.");
+            }
+            synchronized (vehicle) {
+                vehicle.updateStatus(VehicleStatus.RESERVED);
+                vehicle.updateStatus(VehicleStatus.RENTED);
+            }
+        }
+
+        public synchronized Reservation reserve(Vehicle vehicle, String customerId, LocalDate start, LocalDate end, RentalPackage pkg) {
+            if (vehicle.getStatus() == VehicleStatus.MAINTENANCE) {
                 throw new IllegalStateException("Vehicle " + vehicle.getVehicleId() + " is currently unavailable.");
             }
             long days = ChronoUnit.DAYS.between(start, end);
             if (days <= 0) throw new IllegalArgumentException("Reservation duration must be at least 1 day.");
 
             double totalCost = days * pkg.getCostPerDay();
-            vehicle.updateStatus(VehicleStatus.RESERVED);
-
-            return new Reservation(
+            List<Reservation> reservations = calendar.computeIfAbsent(vehicle.getVehicleId(), ignored -> new ArrayList<>());
+            if (reservations.stream().anyMatch(r -> start.isBefore(r.endDate()) && r.startDate().isBefore(end))) {
+                throw new IllegalStateException("Reservation dates overlap.");
+            }
+            Reservation reservation = new Reservation(
                 "RES-" + UUID.randomUUID().toString().substring(0, 8),
                 vehicle.getVehicleId(),
                 customerId,
@@ -652,6 +878,8 @@ public class CarRentalDemo {
                 pkg,
                 totalCost
             );
+            reservations.add(reservation);
+            return reservation;
         }
     }
 }
@@ -660,17 +888,19 @@ public class CarRentalDemo {
 #### Output
 
 ```text
-Reserved CAR-1: SEDAN Base Rental + Full Insurance + GPS Navigation
-Three-day total: 210.00
+Reservation dates overlap.
+Demo Sedan status: RENTED
+After return: MAINTENANCE
+Reserved CAR-1: SEDAN Base Rental + Full Insurance + GPS Navigation + Child Safety Seat + Roadside Assistance
+Three-day total: 255.00
 ```
 
 #### What the Car Rental methods do
 
-- `CarRentalDemo.main(args)` builds a sedan rental package with insurance and GPS, then reserves the vehicle for three days.
-- `VehicleType` lists rental categories; `VehicleStatus` names lifecycle states. `Vehicle` stores identity, model, type, and status. `getVehicleId()`, `getType()`, and `getStatus()` read its fields. `updateStatus(newStatus)` synchronizes the assignment but does not validate transitions.
-- `RentalPackage` defines `getCostPerDay()` and `getDescription()`. `BaseRental` supplies the rate and description for a vehicle type. `RentalAddonDecorator` holds another package. `InsuranceAddon`, `GpsAddon`, and `ChildSeatAddon` each extend its daily price and description with their own add-on, so several can be stacked.
-- `Reservation` records the reservation ID, vehicle, customer, dates, package, and total cost.
-- `RentalService.reserve(vehicle, customerId, start, end, pkg)` checks availability and a positive day count, marks the vehicle reserved, and returns the calculated reservation. The availability read and synchronized status update are separate; there is no atomic check-and-reserve or date-overlap calendar here.
+- `CarRentalDemo.main(args)` builds a package with insurance, GPS, child seat, and roadside assistance; rejects overlapping dates; accepts adjacent dates; and exercises pickup, return, and maintenance.
+- `VehicleType` categorizes inventory and `VehicleStatus` describes its current lifecycle. `Vehicle.getVehicleId()`, `getModel()`, `getType()`, and `getStatus()` expose vehicle details. Synchronized `updateStatus()` rejects invalid lifecycle transitions.
+- `RentalPackage` defines `getCostPerDay()` and `getDescription()`. `BaseRental` supplies the tier rate. `RentalAddonDecorator` wraps a package, and `InsuranceAddon`, `GpsAddon`, `ChildSeatAddon`, and `RoadsideAddon` extend both its description and daily price.
+- `Reservation` records the rental ID, vehicle, customer, dates, package, and total. Synchronized `RentalService.reserve()` validates dates and prevents overlaps for the same vehicle. `pickUp()` checks the reservation and date, then locks the vehicle while moving it to `RENTED`.
 
 ---
 
@@ -705,6 +935,13 @@ public class VendingMachineDemo {
         machine.insertCoin(Coin.QUARTER);
         machine.selectItem("A1");
 
+        System.out.println("Machine state: " + machine.state.getClass().getSimpleName());
+        try {
+            machine.insertCoin(Coin.DIME);
+        } catch (IllegalStateException e) {
+            System.out.println(e.getMessage());
+        }
+        machine.restock(new Item("A1", "Granola bar", 40), 1);
         machine.insertCoin(Coin.DIME);
         System.out.println("Refunded coins: " + machine.refund());
     }
@@ -729,6 +966,7 @@ public class VendingMachineDemo {
 
         public Item getItem(String code) { return items.get(code); }
         public boolean hasStock(String code) { return counts.getOrDefault(code, 0) > 0; }
+        public boolean hasAnyStock() { return counts.values().stream().anyMatch(count -> count > 0); }
         public void deductStock(String code) { counts.put(code, counts.get(code) - 1); }
     }
 
@@ -772,6 +1010,7 @@ public class VendingMachineDemo {
             if (machine.getBalance() < item.priceInCents()) {
                 throw new IllegalStateException("Insufficient balance. Remaining: " + (item.priceInCents() - machine.getBalance()) + "c");
             }
+            machine.planChange(machine.getBalance() - item.priceInCents());
             machine.setSelectedCode(itemCode);
             machine.setState(new DispensingState());
             machine.dispense();
@@ -784,10 +1023,9 @@ public class VendingMachineDemo {
 
         @Override
         public List<Coin> refund(VendingMachine machine) {
-            int refundAmount = machine.getBalance();
             machine.resetBalance();
             machine.setState(new IdleState());
-            return machine.calculateChange(refundAmount);
+            return machine.returnInsertedCoins();
         }
     }
 
@@ -802,23 +1040,69 @@ public class VendingMachineDemo {
             machine.getInventory().deductStock(code);
 
             int changeDue = machine.getBalance() - item.priceInCents();
+            List<Coin> change = machine.payWithChange(changeDue);
             machine.resetBalance();
             machine.setSelectedCode(null);
 
             System.out.println("Dispensed: " + item.name());
             if (changeDue > 0) {
-                System.out.println("Returning change: " + changeDue + "c");
+                System.out.println("Returning change: " + change);
             }
-            machine.setState(new IdleState());
+            machine.setState(machine.getInventory().hasAnyStock() ? new IdleState() : new SoldOutState());
         }
 
         @Override public List<Coin> refund(VendingMachine m) { throw new IllegalStateException("Cannot refund during dispensing."); }
     }
 
+    public static class SoldOutState extends IdleState {
+        @Override public void insertCoin(VendingMachine machine, Coin coin) {
+            throw new IllegalStateException("Machine is sold out.");
+        }
+    }
+
     public static class VendingMachine {
         private VendingState state = new IdleState();
         private final Inventory inventory = new Inventory();
+        private final List<Coin> inserted = new ArrayList<>();
+        private final List<Coin> changeFloat = new ArrayList<>(List.of(Coin.DIME, Coin.NICKEL));
         private int balance = 0;
+
+        public void restock(Item item, int count) {
+            inventory.addItem(item, count);
+            if (state instanceof SoldOutState && inventory.hasAnyStock()) setState(new IdleState());
+        }
+
+        private List<Coin> returnInsertedCoins() {
+            List<Coin> refund = List.copyOf(inserted);
+            inserted.clear();
+            return refund;
+        }
+
+        private List<Coin> planChange(int cents) {
+            List<Coin> available = new ArrayList<>(changeFloat);
+            available.addAll(inserted);
+            List<Coin> change = new ArrayList<>();
+            if (!findChange(available, 0, cents, change)) throw new IllegalStateException("Exact change unavailable.");
+            return change;
+        }
+
+        private boolean findChange(List<Coin> available, int index, int cents, List<Coin> change) {
+            if (cents == 0) return true;
+            if (cents < 0 || index == available.size()) return false;
+            Coin coin = available.get(index);
+            change.add(coin);
+            if (findChange(available, index + 1, cents - coin.getValue(), change)) return true;
+            change.remove(change.size() - 1);
+            return findChange(available, index + 1, cents, change);
+        }
+
+        private List<Coin> payWithChange(int cents) {
+            List<Coin> change = planChange(cents);
+            changeFloat.addAll(inserted);
+            inserted.clear();
+            for (Coin coin : change) changeFloat.remove(coin);
+            return change;
+        }
         private String selectedCode;
 
         public void setState(VendingState state) { this.state = state; }
@@ -829,22 +1113,14 @@ public class VendingMachineDemo {
         public String getSelectedCode() { return selectedCode; }
         public void setSelectedCode(String code) { this.selectedCode = code; }
 
-        public void insertCoin(Coin coin) { state.insertCoin(this, coin); }
+        public void insertCoin(Coin coin) {
+            state.insertCoin(this, coin);
+            inserted.add(coin);
+        }
         public void selectItem(String code) { state.selectItem(this, code); }
         public void dispense() { state.dispense(this); }
         public List<Coin> refund() { return state.refund(this); }
 
-        public List<Coin> calculateChange(int amountInCents) {
-            List<Coin> coins = new ArrayList<>();
-            int remaining = amountInCents;
-            for (Coin c : new Coin[]{Coin.QUARTER, Coin.DIME, Coin.NICKEL, Coin.PENNY}) {
-                while (remaining >= c.getValue()) {
-                    coins.add(c);
-                    remaining -= c.getValue();
-                }
-            }
-            return coins;
-        }
     }
 }
 ```
@@ -853,18 +1129,18 @@ public class VendingMachineDemo {
 
 ```text
 Dispensed: Granola bar
-Returning change: 10c
+Returning change: [DIME]
+Machine state: SoldOutState
+Machine is sold out.
 Refunded coins: [DIME]
 ```
 
 #### What the Vending Machine methods do
 
-- `VendingMachineDemo.main(args)` buys one item with change due, then inserts and refunds a separate coin.
-- `Coin.getValue()` returns a denomination in cents. The `Item` record stores the selection code, name, and price in cents. `Inventory.addItem(item, count)` stores an item and sets its stock; `getItem(code)` looks it up, `hasStock(code)` checks for positive stock, and `deductStock(code)` decrements its count.
-- `VendingState` defines `insertCoin`, `selectItem`, `dispense`, and `refund`; `VendingMachine` delegates its public operations to the current state.
-- `IdleState` accepts the first coin and switches to `HasCoinState`. It rejects selection and dispensing and returns an empty refund. `HasCoinState` adds more coins, validates item code, stock, and balance on selection, and switches to `DispensingState` to dispense immediately. A refund from `HasCoinState` resets the balance, returns to idle, and converts the amount to coins; a direct dispense request before selection is rejected.
-- `DispensingState.dispense(machine)` deducts one item, clears the balance and selection, prints the item and any change due, and returns to idle. It rejects coin insertion, selection, and refund while dispensing. There is no separate sold-out state in the snippet.
-- `VendingMachine` owns inventory, balance, and selection. `setState()` swaps the handler; the balance and selection helpers let handlers update the current transaction. `calculateChange(amountInCents)` emits the largest coin denominations first; dispensing prints the change amount rather than tracking a physical coin supply. The state transitions are not synchronized.
+- `VendingMachineDemo.main(args)` buys the last item and receives a physical coin breakdown, then restocks and exercises a separate refund.
+- `Coin.getValue()` interprets denominations in cents; `Item` stores a code, name, and price. `Inventory.addItem()`, `getItem()`, `hasStock()`, `hasAnyStock()`, and `deductStock()` track selection and availability.
+- `VendingState` is the contract for coin insertion, selection, dispensing, and refund. `IdleState` waits for the first coin; `HasCoinState` validates the selection, plans change before dispensing, or refunds the inserted coins. `DispensingState` applies the change plan and deducts the item. `SoldOutState` rejects new coins until restocked.
+- `VendingMachine` delegates operations to its state. `restock()` resets a sold-out machine; `planChange()` and `findChange()` search only available coins; `payWithChange()` updates the coin float and `returnInsertedCoins()` refunds the original coins. The machine is driven on one thread.
 
 ---
 
@@ -893,10 +1169,12 @@ public class ElevatorDemo {
     public static void main(String[] args) {
         ElevatorCar car1 = new ElevatorCar(1);
         ElevatorCar car2 = new ElevatorCar(2);
-        ElevatorDispatcher dispatcher = new ElevatorDispatcher(List.of(car1, car2));
+        ElevatorDispatcher dispatcher = new ElevatorDispatcher(List.of(car1, car2), new LoadAwareDispatch());
 
         car1.addRequest(7);
         car1.step();
+        car1.setLoad(8);
+        System.out.println("Door after stop: " + car1.getDoorState());
         ElevatorCar assigned = dispatcher.dispatchHallCall(5, Direction.DOWN);
         System.out.println("Assigned elevator: " + assigned.getId());
         assigned.step();
@@ -913,6 +1191,7 @@ public class ElevatorDemo {
         private final int id;
         private int currentFloor = 1;
         private Direction direction = Direction.IDLE;
+        private volatile int load;
         private DoorState doorState = DoorState.CLOSED;
 
         // Min-heap for UP requests (serves nearest floor first)
@@ -973,21 +1252,40 @@ public class ElevatorDemo {
             return distance + 100; // Penalty for moving in opposite direction
         }
 
+        public void setLoad(int passengers) {
+            if (passengers < 0) throw new IllegalArgumentException("Invalid passenger count.");
+            load = passengers;
+        }
+
+        public synchronized DoorState getDoorState() { return doorState; }
+
         public int getId() { return id; }
         public int getCurrentFloor() { return currentFloor; }
         public Direction getDirection() { return direction; }
     }
 
+    public interface DispatchStrategy {
+        int score(ElevatorCar car, int floor, Direction direction);
+    }
+
+    public static class LoadAwareDispatch implements DispatchStrategy {
+        @Override public int score(ElevatorCar car, int floor, Direction direction) {
+            return car.calculateSuitability(floor, direction) + car.load;
+        }
+    }
+
     public static class ElevatorDispatcher {
         private final List<ElevatorCar> elevators;
+        private final DispatchStrategy strategy;
 
-        public ElevatorDispatcher(List<ElevatorCar> elevators) {
-            this.elevators = elevators;
+        public ElevatorDispatcher(List<ElevatorCar> elevators, DispatchStrategy strategy) {
+            this.elevators = List.copyOf(elevators);
+            this.strategy = strategy;
         }
 
         public synchronized ElevatorCar dispatchHallCall(int floor, Direction direction) {
             ElevatorCar bestCar = elevators.stream()
-                .min(Comparator.comparingInt(car -> car.calculateSuitability(floor, direction)))
+                .min(Comparator.comparingInt(car -> strategy.score(car, floor, direction)))
                 .orElseThrow();
 
             bestCar.addRequest(floor);
@@ -1000,18 +1298,17 @@ public class ElevatorDemo {
 #### Output
 
 ```text
-Assigned elevator: 1
+Door after stop: CLOSED
+Assigned elevator: 2
 Arrived at floor 5
 Passenger dropped off at floor 2
 ```
 
 #### What the Elevator methods do
 
-- `ElevatorDemo.main(args)` positions one car, dispatches a hall call, then adds and serves a passenger's destination.
-- `Direction` names up, down, and idle; `DoorState` names open and closed.
-- `ElevatorCar.addRequest(targetFloor)` opens and closes the door immediately at the current floor or queues the target in the appropriate direction. `step()` serves the next stop in the current direction, then reverses or goes idle when that queue is empty. Both synchronize on the car. `openAndCloseDoor()` simulates a stop by toggling the door state.
-- `ElevatorCar.calculateSuitability(floor, requestedDirection)` scores distance and adds a penalty when a moving car cannot serve the call along its current route; lower is better. `getId()`, `getCurrentFloor()`, and `getDirection()` expose car state. The scoring method and getters do not acquire the car's lock.
-- `ElevatorDispatcher.dispatchHallCall(floor, direction)` scores the available cars, sends the floor to the best-scoring car, and returns it. Dispatch calls serialize on the dispatcher; this is not a shared lock over all car state.
+- `ElevatorDemo.main(args)` places one car near the hall call but gives it a heavier load, reads its door state, then serves the call and passenger destination.
+- `Direction` and `DoorState` label car movement and doors. `ElevatorCar.addRequest()` queues a stop or opens and closes the door at the current floor. `step()` serves the next directional stop. These methods and `getDoorState()` lock the car; `setLoad()` updates the volatile passenger count.
+- `ElevatorCar.calculateSuitability()` scores proximity and direction. `DispatchStrategy.score()` defines the pluggable score; `LoadAwareDispatch` adds the passenger count. `ElevatorDispatcher.dispatchHallCall()` serializes selection and submits the stop to the lowest-scoring car.
 
 ---
 
@@ -1036,9 +1333,22 @@ public class AtmCashDispenserDemo {
 
     public static void main(String[] args) {
         AtmService atm = new AtmService();
+        atm.addAccount("CARD-1", "1234", 20_000);
+        try {
+            atm.withdrawCash("CARD-1", "0000", 180);
+        } catch (IllegalArgumentException e) {
+            System.out.println(e.getMessage());
+        }
+        for (int rejectedAmount : List.of(20_010, 19_000)) {
+            try {
+                atm.withdrawCash("CARD-1", "1234", rejectedAmount);
+            } catch (IllegalStateException e) {
+                System.out.println(e.getMessage());
+            }
+        }
         int amount = 180;
         System.out.println("Withdrawal amount: " + amount);
-        System.out.println("Dispensed notes (denomination=count): " + atm.withdrawCash(amount));
+        System.out.println("Dispensed notes (denomination=count): " + atm.withdrawCash("CARD-1", "1234", amount));
     }
 
     public static abstract class CashDispenser {
@@ -1055,25 +1365,25 @@ public class AtmCashDispenserDemo {
             this.nextDispenser = next;
         }
 
-        public synchronized void dispense(int remainingAmount, Map<Integer, Integer> dispensedSummary) {
-            if (remainingAmount <= 0) return;
-
-            int neededNotes = remainingAmount / denomination;
-            int notesToDispense = Math.min(neededNotes, availableNotes);
-
-            if (notesToDispense > 0) {
-                availableNotes -= notesToDispense;
-                dispensedSummary.put(denomination, notesToDispense);
-                remainingAmount -= (notesToDispense * denomination);
+        public boolean plan(int amount, Map<Integer, Integer> notes) {
+            if (amount == 0) return true;
+            if (amount > totalCash()) return false;
+            for (int count = Math.min(amount / denomination, availableNotes); count >= 0; count--) {
+                if (count > 0) notes.put(denomination, count);
+                int remainder = amount - count * denomination;
+                if (remainder == 0 || nextDispenser != null && nextDispenser.plan(remainder, notes)) return true;
+                notes.remove(denomination);
             }
+            return false;
+        }
 
-            if (remainingAmount > 0) {
-                if (nextDispenser != null) {
-                    nextDispenser.dispense(remainingAmount, dispensedSummary);
-                } else {
-                    throw new IllegalStateException("Unable to dispense exact cash amount with available denominations.");
-                }
-            }
+        private long totalCash() {
+            return (long) denomination * availableNotes + (nextDispenser == null ? 0 : nextDispenser.totalCash());
+        }
+
+        public void dispense(Map<Integer, Integer> notes) {
+            availableNotes -= notes.getOrDefault(denomination, 0);
+            if (nextDispenser != null) nextDispenser.dispense(notes);
         }
     }
 
@@ -1084,6 +1394,14 @@ public class AtmCashDispenserDemo {
 
     public static class AtmService {
         private final CashDispenser dispenserChain;
+        private record Account(String pin, int balance) {}
+        private final Map<String, Account> accounts = new HashMap<>();
+
+        public synchronized void addAccount(String card, String pin, int balance) {
+            if (balance < 0 || accounts.putIfAbsent(card, new Account(pin, balance)) != null) {
+                throw new IllegalArgumentException("Invalid or duplicate account.");
+            }
+        }
 
         public AtmService() {
             CashDispenser d100 = new Dispenser100(50);
@@ -1097,12 +1415,17 @@ public class AtmCashDispenserDemo {
             this.dispenserChain = d100;
         }
 
-        public synchronized Map<Integer, Integer> withdrawCash(int amount) {
+        public synchronized Map<Integer, Integer> withdrawCash(String card, String pin, int amount) {
             if (amount <= 0 || amount % 10 != 0) {
                 throw new IllegalArgumentException("Amount must be a positive multiple of 10.");
             }
+            Account account = accounts.get(card);
+            if (account == null || !account.pin().equals(pin)) throw new IllegalArgumentException("Card authentication failed.");
+            if (account.balance() < amount) throw new IllegalStateException("Insufficient account balance.");
             Map<Integer, Integer> dispensed = new LinkedHashMap<>();
-            dispenserChain.dispense(amount, dispensed);
+            if (!dispenserChain.plan(amount, dispensed)) throw new IllegalStateException("ATM cannot dispense exact cash.");
+            dispenserChain.dispense(dispensed);
+            accounts.put(card, new Account(pin, account.balance() - amount));
             return dispensed;
         }
     }
@@ -1112,16 +1435,18 @@ public class AtmCashDispenserDemo {
 #### Output
 
 ```text
+Card authentication failed.
+Insufficient account balance.
+ATM cannot dispense exact cash.
 Withdrawal amount: 180
 Dispensed notes (denomination=count): {100=1, 50=1, 20=1, 10=1}
 ```
 
 #### What the ATM Cash Dispenser methods do
 
-- `AtmCashDispenserDemo.main(args)` withdraws 180 and prints how many notes each denomination supplied.
-- `CashDispenser` represents one cassette. `setNextDispenser(next)` links it to the next cassette. Synchronized `dispense(remainingAmount, dispensedSummary)` consumes as many notes of its denomination as it can use, records the count, and forwards any remainder. If no cassette remains to finish the amount, it throws; earlier deductions are not rolled back.
-- `Dispenser100`, `Dispenser50`, `Dispenser20`, and `Dispenser10` configure their respective denominations. Their constructors take an initial note count and use the shared dispensing logic.
-- `AtmService` links the cassettes in descending denomination order. Synchronized `withdrawCash(amount)` checks for a positive multiple of ten, runs the chain, and returns the breakdown. It serializes withdrawals on the same service; card authentication and account balances are outside this snippet.
+- `AtmCashDispenserDemo.main(args)` uses a demo card, shows PIN, balance, and cash-supply rejections, and then withdraws successfully.
+- `CashDispenser` models a cassette. `setNextDispenser()` links cassettes. `totalCash()` sums remaining capacity; `plan()` tries note combinations without changing counts, backtracking if a remainder cannot be supplied. `dispense()` applies an already validated plan.
+- `Dispenser100`, `Dispenser50`, `Dispenser20`, and `Dispenser10` fix the denominations. `AtmService.addAccount()` registers a simulated `Account`. Synchronized `withdrawCash()` checks the PIN, balance, and note plan before updating both the cassettes and account. This is an in-memory example, not a banking integration.
 
 ---
 
@@ -1147,12 +1472,17 @@ public class OrderManagementDemo {
     public static void main(String[] args) {
         Order order = new Order("ORD-1", List.of(new OrderLineItem("SKU-1", 2, 12.50)));
         order.addListener(new StatusLogListener());
-        order.addListener(new ShippingNotificationListener());
+        order.addListener(new ShippingNotificationListener((id, message) -> System.out.println("SMS " + id + ": " + message)));
+        order.addListener(new InventoryReservationListener(Map.of("SKU-1", 3), order.getItems()));
 
         for (OrderStatus status : List.of(OrderStatus.PAYMENT_PENDING, OrderStatus.PAID,
                 OrderStatus.PACKING, OrderStatus.SHIPPED, OrderStatus.DELIVERED)) {
             order.transitionTo(status);
         }
+        order.transitionTo(OrderStatus.REFUNDED);
+        Order cancelled = new Order("ORD-2", List.of());
+        cancelled.addListener(new StatusLogListener());
+        cancelled.transitionTo(OrderStatus.CANCELLED);
     }
 
     public enum OrderStatus {
@@ -1198,11 +1528,41 @@ public class OrderManagementDemo {
         }
     }
 
+    public interface SmsGateway {
+        void send(String orderId, String message);
+    }
+
+    public static class InventoryReservationListener implements OrderLifecycleListener {
+        private final Map<String, Integer> stock;
+        private final List<OrderLineItem> items;
+
+        public InventoryReservationListener(Map<String, Integer> stock, List<OrderLineItem> items) {
+            this.stock = new HashMap<>(stock);
+            this.items = List.copyOf(items);
+        }
+
+        @Override public synchronized void onStatusChanged(String orderId, OrderStatus from, OrderStatus to) {
+            Map<String, Integer> requested = new HashMap<>();
+            for (OrderLineItem item : items) requested.merge(item.sku(), item.quantity(), Integer::sum);
+            if (to == OrderStatus.PAID) {
+                if (requested.entrySet().stream().anyMatch(item -> stock.getOrDefault(item.getKey(), 0) < item.getValue())) {
+                    System.out.println("Inventory reservation declined for " + orderId);
+                    return;
+                }
+                requested.forEach((sku, quantity) -> stock.computeIfPresent(sku, (key, count) -> count - quantity));
+                System.out.println("Inventory reserved for " + orderId + ": " + requested);
+            }
+        }
+    }
+
     public static class ShippingNotificationListener implements OrderLifecycleListener {
+        private final SmsGateway sms;
+
+        public ShippingNotificationListener(SmsGateway sms) { this.sms = sms; }
         @Override
         public void onStatusChanged(String orderId, OrderStatus from, OrderStatus to) {
             if (to == OrderStatus.SHIPPED) {
-                System.out.println("Customer notification: Order " + orderId + " has shipped.");
+                sms.send(orderId, "Order has shipped.");
             }
         }
     }
@@ -1246,23 +1606,23 @@ public class OrderManagementDemo {
 ```text
 ORD-1: CREATED -> PAYMENT_PENDING
 ORD-1: PAYMENT_PENDING -> PAID
+Inventory reserved for ORD-1: {SKU-1=2}
 ORD-1: PAID -> PACKING
 ORD-1: PACKING -> SHIPPED
-Customer notification: Order ORD-1 has shipped.
+SMS ORD-1: Order has shipped.
 ORD-1: SHIPPED -> DELIVERED
+ORD-1: DELIVERED -> REFUNDED
+ORD-2: CREATED -> CANCELLED
 ```
 
 #### What the OMS methods do
 
-- `main(args)` creates an order, registers both listeners, and takes the order from `CREATED` through `DELIVERED`.
-- `OrderStatus.canTransitionTo(next)` answers whether the current status permits the requested next status. Each enum constant supplies its own rule; `CANCELLED` and `REFUNDED` allow no further transitions.
-- `OrderLineItem` is a record. Java provides the constructor and the `sku()`, `quantity()`, and `unitPrice()` accessors.
-- `Order(orderId, items)` creates a `CREATED` order and stores an unmodifiable copy of its line-item list. `getOrderId()` returns its identifier, `getStatus()` returns its current status, and `getItems()` returns that unmodifiable list.
-- `addListener(listener)` registers a callback for future status changes; it does not replay past changes.
-- `transitionTo(newStatus)` locks this order while it validates the change, updates the status, and notifies the registered listeners. An invalid change throws `IllegalStateException` before updating the order or calling any listener.
-- `OrderLifecycleListener.onStatusChanged(orderId, from, to)` is the callback contract: it receives the order ID and the old and new statuses after a successful update. `StatusLogListener` prints every transition. `ShippingNotificationListener` prints a simulated customer notification only when the new status is `SHIPPED`; it does not send a real message.
+- `OrderManagementDemo.main(args)` registers logging, inventory, and SMS listeners, runs the normal fulfillment path, refunds the delivered order, and cancels a second order.
+- `OrderStatus.canTransitionTo(next)` defines allowed transitions for each status. `OrderLineItem` holds a SKU, quantity, and unit price. `Order` copies its items and exposes ID, status, and items through its getters.
+- `Order.addListener()` registers future callbacks. Synchronized `transitionTo()` validates the next status, applies it, and invokes `OrderLifecycleListener.onStatusChanged()`; invalid transitions do not change state or notify.
+- `StatusLogListener` logs every transition. `InventoryReservationListener` checks the entire requested quantity and reserves demo stock on `PAID`. `ShippingNotificationListener` calls `SmsGateway.send()` on `SHIPPED`; the demo gateway prints the simulated SMS without contacting a provider.
 
-The callbacks run while the order's lock is held. Keep them short in this example: a slow callback delays the caller, and a callback that throws can prevent later listeners from running even though the status has already changed. See [Java-specific terms](#java-glossary) for the Java syntax and concurrency APIs used here.
+Callbacks run while holding the order lock. Keep them short and see [Java-specific terms](#java-glossary) for the relevant Java constructs.
 
 ---
 
@@ -1276,59 +1636,175 @@ Focuses on: **Graph debt minimization algorithms**, **spatial matching**, **Faca
 
 #### Problem Overview
 Design an expense sharing and ledger tracking platform (like Splitwise):
-- Support multiple split types: `EQUAL`, `EXACT` dollar amounts, and `PERCENTAGE` splits.
+- Support multiple split types: `EQUAL`, `EXACT` dollar amounts, and `PERCENT` splits.
 - Maintain net balance ledgers between users across individual and group expenses.
-- **Debt Simplification Algorithm**: Minimize the total number of inter-user settling transactions using a greedy min-cash-flow graph settlement algorithm.
+- **Debt Simplification Algorithm**: Suggest a short list of settlement payments using a greedy algorithm. It does not guarantee the minimum possible number of payments.
 
 #### Core Domain Model & Design Patterns
-- **Patterns**: `Strategy` (Split computation: `EqualSplit`, `ExactSplit`, `PercentSplit`), `Observer` (Balance update notifications).
+- **Patterns**: `Strategy` (Split computation selected by `SplitType`). Balance update notifications are outside this snippet.
 - **Algorithm**: Net balance reduction with dual PriorityQueues (`Debtors` ascending min-heap, `Creditors` descending max-heap). Reduces up to $N(N - 1)$ pairwise debts to at most $N - 1$ total transactions.
 
 #### Production-Ready Java Implementation
 
 ```java
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.*;
 
 public class SplitwiseDemo {
 
     public static void main(String[] args) {
         ExpenseService expenses = new ExpenseService();
-        expenses.addExpense("Alice", 90.00,
-            List.of(new Split("Alice", 30.00), new Split("Bob", 30.00), new Split("Cara", 30.00)));
-        expenses.addExpense("Bob", 60.00, List.of(new Split("Bob", 20.00), new Split("Cara", 40.00)));
+        User alice = new User("Alice", "Alice", "alice@example.com");
+        User bob = new User("Bob", "Bob", "bob@example.com");
+        User cara = new User("Cara", "Cara", "cara@example.com");
 
-        Map<String, Double> balances = expenses.computeNetBalances();
-        System.out.println("Net balances: " + new TreeMap<>(balances));
+        printSplits(SplitType.EQUAL, expenses.addExpense(alice, 10.00, SplitType.EQUAL, List.of(
+            new Share(alice, 0), new Share(bob, 0), new Share(cara, 0))));
+        printSplits(SplitType.EXACT, expenses.addExpense(bob, 8.00, SplitType.EXACT, List.of(
+            new Share(bob, 3.25), new Share(cara, 4.75))));
+        printSplits(SplitType.PERCENT, expenses.addExpense(cara, 10.01, SplitType.PERCENT, List.of(
+            new Share(alice, 50), new Share(bob, 25), new Share(cara, 25))));
+
+        Map<String, Long> balances = expenses.computeNetBalances();
+        Map<String, BigDecimal> dollars = new TreeMap<>();
+        balances.forEach((userId, cents) -> dollars.put(userId, BigDecimal.valueOf(cents, 2)));
+        System.out.println("Net balances: " + dollars);
         for (DebtSimplifier.Transaction payment : DebtSimplifier.simplifyDebts(balances)) {
-            System.out.printf("%s pays %s %.2f%n", payment.fromUser(), payment.toUser(), payment.amount());
+            System.out.println(payment.fromUser() + " pays " + payment.toUser() + " "
+                + BigDecimal.valueOf(payment.cents(), 2));
         }
+    }
+
+    private static void printSplits(SplitType type, List<Split> splits) {
+        StringJoiner amounts = new StringJoiner(", ");
+        for (Split split : splits) {
+            amounts.add(split.userId() + "=" + BigDecimal.valueOf(split.cents(), 2));
+        }
+        System.out.println(type + ": " + amounts);
     }
 
     public record User(String userId, String name, String email) {}
 
-    public enum SplitType { EQUAL, EXACT, PERCENT }
+    public record Share(User user, double value) {}
 
-    public record Split(String userId, double amount) {}
+    public record Split(String userId, long cents) {}
+
+    public enum SplitType {
+        EQUAL, EXACT, PERCENT;
+
+        public List<Split> allocate(double totalAmount, List<Share> shares) {
+            long totalCents = toCents(totalAmount);
+            if (totalCents == 0 || shares.isEmpty()) {
+                throw new IllegalArgumentException("A positive expense and at least one participant are required.");
+            }
+            Set<String> userIds = new HashSet<>();
+            for (Share share : shares) {
+                if (!userIds.add(Objects.requireNonNull(share.user().userId()))) {
+                    throw new IllegalArgumentException("Duplicate participant: " + share.user().userId());
+                }
+            }
+
+            long[] cents = switch (this) {
+                case EQUAL -> equalShares(totalCents, shares);
+                case EXACT -> exactShares(totalCents, shares);
+                case PERCENT -> percentShares(totalCents, shares);
+            };
+            List<Split> splits = new ArrayList<>(shares.size());
+            for (int i = 0; i < shares.size(); i++) {
+                splits.add(new Split(shares.get(i).user().userId(), cents[i]));
+            }
+            return List.copyOf(splits);
+        }
+
+        private static long[] equalShares(long totalCents, List<Share> shares) {
+            int count = shares.size();
+            long[] cents = new long[count];
+            for (int i = 0; i < count; i++) {
+                if (shares.get(i).value() != 0) {
+                    throw new IllegalArgumentException("Equal splits take participants only; use zero for each value.");
+                }
+                cents[i] = totalCents / count + (i < totalCents % count ? 1 : 0);
+            }
+            return cents;
+        }
+
+        private static long[] exactShares(long totalCents, List<Share> shares) {
+            long[] cents = new long[shares.size()];
+            long remaining = totalCents;
+            for (int i = 0; i < shares.size(); i++) {
+                cents[i] = toCents(shares.get(i).value());
+                remaining -= cents[i];
+                if (remaining < 0) break;
+            }
+            if (remaining != 0) {
+                throw new IllegalArgumentException("Exact shares must add up to the expense total.");
+            }
+            return cents;
+        }
+
+        private static long[] percentShares(long totalCents, List<Share> shares) {
+            List<BigDecimal> percentages = shares.stream().map(share -> nonNegativeDecimal(share.value())).toList();
+            BigDecimal sum = percentages.stream().reduce(BigDecimal.ZERO, BigDecimal::add);
+            if (sum.compareTo(BigDecimal.valueOf(100)) != 0) {
+                throw new IllegalArgumentException("Percentage shares must add up to 100.");
+            }
+
+            long[] cents = new long[shares.size()];
+            long remaining = totalCents;
+            List<BigDecimal> remainders = new ArrayList<>();
+            List<Integer> order = new ArrayList<>();
+            for (int i = 0; i < shares.size(); i++) {
+                BigDecimal quota = percentages.get(i).multiply(BigDecimal.valueOf(totalCents)).movePointLeft(2);
+                cents[i] = quota.setScale(0, RoundingMode.DOWN).longValueExact();
+                remaining -= cents[i];
+                remainders.add(quota.subtract(BigDecimal.valueOf(cents[i])));
+                order.add(i);
+            }
+            order.sort(Comparator.comparing(remainders::get).reversed());
+            for (int i = 0; i < remaining; i++) {
+                cents[order.get(i)]++;
+            }
+            return cents;
+        }
+
+        private static long toCents(double amount) {
+            try {
+                return nonNegativeDecimal(amount).movePointRight(2).longValueExact();
+            } catch (ArithmeticException e) {
+                throw new IllegalArgumentException("Amounts must fit in whole cents.", e);
+            }
+        }
+
+        private static BigDecimal nonNegativeDecimal(double value) {
+            if (!Double.isFinite(value) || value < 0) {
+                throw new IllegalArgumentException("Share values and totals must be finite and non-negative.");
+            }
+            return BigDecimal.valueOf(value);
+        }
+    }
 
     public static class DebtSimplifier {
-        public record Transaction(String fromUser, String toUser, double amount) {}
+        public record Transaction(String fromUser, String toUser, long cents) {}
 
         /**
          * Solves the Min-Cash-Flow problem greedily using dual heaps.
          * Runs in O(V log V) time where V is the number of users.
          */
-        public static List<Transaction> simplifyDebts(Map<String, Double> netBalances) {
+        public static List<Transaction> simplifyDebts(Map<String, Long> netBalances) {
             // Debtors: sorted by balance ascending (most negative first)
-            PriorityQueue<Map.Entry<String, Double>> debtors =
-                new PriorityQueue<>(Comparator.comparingDouble(Map.Entry::getValue));
+            PriorityQueue<Map.Entry<String, Long>> debtors =
+                new PriorityQueue<>(Comparator.comparingLong(Map.Entry<String, Long>::getValue)
+                    .thenComparing(Map.Entry::getKey));
 
             // Creditors: sorted by balance descending (highest positive first)
-            PriorityQueue<Map.Entry<String, Double>> creditors =
-                new PriorityQueue<>((a, b) -> Double.compare(b.getValue(), a.getValue()));
+            PriorityQueue<Map.Entry<String, Long>> creditors =
+                new PriorityQueue<>(Comparator.comparingLong(Map.Entry<String, Long>::getValue).reversed()
+                    .thenComparing(Map.Entry::getKey));
 
-            for (Map.Entry<String, Double> entry : netBalances.entrySet()) {
-                if (entry.getValue() < -0.01) debtors.add(new AbstractMap.SimpleEntry<>(entry));
-                else if (entry.getValue() > 0.01) creditors.add(new AbstractMap.SimpleEntry<>(entry));
+            for (Map.Entry<String, Long> entry : netBalances.entrySet()) {
+                if (entry.getValue() < 0) debtors.add(new AbstractMap.SimpleEntry<>(entry));
+                else if (entry.getValue() > 0) creditors.add(new AbstractMap.SimpleEntry<>(entry));
             }
 
             List<Transaction> transactions = new ArrayList<>();
@@ -1336,17 +1812,17 @@ public class SplitwiseDemo {
                 var debtor = debtors.poll();
                 var creditor = creditors.poll();
 
-                double debit = -debtor.getValue();
-                double credit = creditor.getValue();
-                double settledAmount = Math.min(debit, credit);
+                long debit = -debtor.getValue();
+                long credit = creditor.getValue();
+                long settledAmount = Math.min(debit, credit);
 
-                transactions.add(new Transaction(debtor.getKey(), creditor.getKey(), Math.round(settledAmount * 100.0) / 100.0));
+                transactions.add(new Transaction(debtor.getKey(), creditor.getKey(), settledAmount));
 
-                if (debit > settledAmount + 0.01) {
+                if (debit > settledAmount) {
                     debtor.setValue(-(debit - settledAmount));
                     debtors.add(debtor);
                 }
-                if (credit > settledAmount + 0.01) {
+                if (credit > settledAmount) {
                     creditor.setValue(credit - settledAmount);
                     creditors.add(creditor);
                 }
@@ -1356,28 +1832,31 @@ public class SplitwiseDemo {
     }
 
     public static class ExpenseService {
-        private final Map<String, Map<String, Double>> pairwiseBalance = new HashMap<>();
+        private final Map<String, Map<String, Long>> pairwiseBalance = new HashMap<>();
 
-        public synchronized void addExpense(String paidBy, double totalAmount, List<Split> splits) {
-            for (Split s : splits) {
-                if (s.userId().equals(paidBy)) continue;
-                adjustBalance(s.userId(), paidBy, s.amount());
+        public synchronized List<Split> addExpense(User payer, double totalAmount, SplitType type, List<Share> shares) {
+            String paidBy = Objects.requireNonNull(payer.userId());
+            List<Split> splits = type.allocate(totalAmount, shares);
+            for (Split split : splits) {
+                if (split.userId().equals(paidBy) || split.cents() == 0) continue;
+                adjustBalance(split.userId(), paidBy, split.cents());
             }
+            return splits;
         }
 
-        private void adjustBalance(String debtor, String creditor, double amount) {
+        private void adjustBalance(String debtor, String creditor, long cents) {
             pairwiseBalance.putIfAbsent(debtor, new HashMap<>());
-            pairwiseBalance.get(debtor).merge(creditor, amount, Double::sum);
+            pairwiseBalance.get(debtor).merge(creditor, cents, Long::sum);
 
             pairwiseBalance.putIfAbsent(creditor, new HashMap<>());
-            pairwiseBalance.get(creditor).merge(debtor, -amount, Double::sum);
+            pairwiseBalance.get(creditor).merge(debtor, -cents, Long::sum);
         }
 
-        public Map<String, Double> computeNetBalances() {
-            Map<String, Double> net = new HashMap<>();
+        public synchronized Map<String, Long> computeNetBalances() {
+            Map<String, Long> net = new HashMap<>();
             for (var outer : pairwiseBalance.entrySet()) {
                 for (var inner : outer.getValue().entrySet()) {
-                    net.merge(inner.getKey(), inner.getValue(), Double::sum);
+                    net.merge(inner.getKey(), inner.getValue(), Long::sum);
                 }
             }
             return net;
@@ -1389,16 +1868,20 @@ public class SplitwiseDemo {
 #### Output
 
 ```text
-Net balances: {Alice=60.0, Bob=10.0, Cara=-70.0}
-Cara pays Alice 60.00
-Cara pays Bob 10.00
+EQUAL: Alice=3.34, Bob=3.33, Cara=3.33
+EXACT: Bob=3.25, Cara=4.75
+PERCENT: Alice=5.01, Bob=2.50, Cara=2.50
+Net balances: {Alice=1.65, Bob=-1.08, Cara=-0.57}
+Bob pays Alice 1.08
+Cara pays Alice 0.57
 ```
 
 #### What the Splitwise methods do
 
-- `SplitwiseDemo.main(args)` records two expenses with already-calculated shares, prints the net balances, and prints suggested settlement payments.
-- The `User` record describes a user ID, name, and email; the demo passes user IDs directly. `SplitType` names equal, exact, and percentage modes, but the snippet does not calculate shares for those modes. The `Split` record stores a user ID and their calculated share.
-- `ExpenseService.addExpense(paidBy, totalAmount, splits)` synchronizes ledger updates and skips the payer's own split. `adjustBalance(debtor, creditor, amount)` records opposite amounts in the two directions. The method uses the supplied share amounts, not `totalAmount`, to update debts. `computeNetBalances()` sums the ledger into positive creditor and negative debtor totals; it does not take the same lock, so it should not be treated as a consistent snapshot during concurrent updates.
+- `SplitwiseDemo.main(args)` records one expense per split type, then prints net balances and suggested settlements. `printSplits(type, splits)` formats the allocated cents as dollar amounts.
+- `User` stores a user ID, name, and email. `Share` pairs a participant with an input value; `Split` pairs a user ID with their allocated cents.
+- `SplitType.allocate(totalAmount, shares)` validates the total and participants before calculating shares. `equalShares()` divides whole cents evenly and gives any leftover cents to the first participants in input order. `exactShares()` accepts dollar amounts only if they add up to the total in cents. `percentShares()` requires percentages to add up to 100, rounds each quota down to cents, then gives the leftover cents to the largest fractional remainders, breaking ties in input order. `toCents()` and `nonNegativeDecimal()` reject fractional-cent, negative, or non-finite money inputs.
+- `ExpenseService.addExpense(payer, totalAmount, type, shares)` calculates all splits before updating the ledger, skips the payer's own share, and returns the allocation. `adjustBalance(debtor, creditor, cents)` records opposite amounts for the two users. `computeNetBalances()` sums the ledger into positive creditor and negative debtor totals. Both public ledger methods synchronize on the same service.
 - `DebtSimplifier.simplifyDebts(netBalances)` matches the largest remaining debtor and creditor with two priority queues, then requeues any unsettled balance. Each `Transaction` record says who pays whom and how much; the method proposes payments without applying them to the expense ledger.
 
 ---
@@ -1424,14 +1907,23 @@ import java.util.concurrent.*;
 public class UberDemo {
 
     public static void main(String[] args) {
-        RideDispatchService rides = new RideDispatchService(new NearestDriverStrategy());
+        RideDispatchService rides = new RideDispatchService(new HighestRatedNearby());
         rides.registerDriver(new Driver("driver-1", new Location(40.01, -74.00), 4.8));
         rides.registerDriver(new Driver("driver-2", new Location(40.04, -74.00), 4.9));
 
         Location pickup = new Location(40.00, -74.00);
         Location drop = new Location(40.03, -74.00);
-        Trip trip = rides.requestRide("rider-1", pickup, drop, 1.5);
+        Driver offline = new Driver("driver-3", pickup, 5.0);
+        offline.setOffline(true);
+        rides.registerDriver(offline);
+        rides.addListener((trip, status) -> System.out.println(trip.riderId() + ": " + status));
+        Trip trip = rides.requestRide("rider-1", pickup, drop, 3, new AirportSurcharge(new TollFare(new BaseFare(), 2.0)));
         System.out.printf("Assigned driver: %s; fare: %.2f%n", trip.driverId(), trip.fare());
+        for (TripStatus status : List.of(TripStatus.DRIVER_ARRIVED, TripStatus.IN_TRIP)) trip.advance(status);
+        trip.updateLocation(drop);
+        System.out.println("Updated trip location: " + trip.location());
+        trip.advance(TripStatus.COMPLETED);
+        rides.requestRide("rider-2", pickup, drop, 1, new BaseFare()).advance(TripStatus.CANCELLED);
     }
 
     public record Location(double latitude, double longitude) {
@@ -1449,7 +1941,7 @@ public class UberDemo {
         private final String driverId;
         private Location location;
         private double rating;
-        private DriverStatus status = DriverStatus.AVAILABLE;
+        private volatile DriverStatus status = DriverStatus.AVAILABLE;
 
         public Driver(String id, Location loc, double rating) {
             this.driverId = id;
@@ -1464,6 +1956,13 @@ public class UberDemo {
             }
             return false;
         }
+
+        public synchronized void setOffline(boolean offline) {
+            if (status == DriverStatus.ON_TRIP) throw new IllegalStateException("Driver is on a trip.");
+            status = offline ? DriverStatus.OFFLINE : DriverStatus.AVAILABLE;
+        }
+
+        private synchronized void finishTrip() { status = DriverStatus.AVAILABLE; }
 
         public String getDriverId() { return driverId; }
         public Location getLocation() { return location; }
@@ -1484,6 +1983,35 @@ public class UberDemo {
         }
     }
 
+    public static class HighestRatedNearby implements DriverMatchingStrategy {
+        @Override public Optional<Driver> match(Location pickup, List<Driver> drivers) {
+            return drivers.stream().filter(d -> d.getStatus() == DriverStatus.AVAILABLE
+                && d.getLocation().distanceTo(pickup) <= 5).max(Comparator.comparingDouble(Driver::getRating));
+        }
+    }
+
+    public interface Fare {
+        double price(Location pickup, Location drop, double surge);
+    }
+
+    public static class BaseFare implements Fare {
+        @Override public double price(Location pickup, Location drop, double surge) {
+            return PricingEngine.calculateFare(pickup, drop, surge);
+        }
+    }
+
+    public record TollFare(Fare base, double toll) implements Fare {
+        @Override public double price(Location pickup, Location drop, double surge) {
+            return base.price(pickup, drop, surge) + toll;
+        }
+    }
+
+    public record AirportSurcharge(Fare base) implements Fare {
+        @Override public double price(Location pickup, Location drop, double surge) {
+            return base.price(pickup, drop, surge) + 3;
+        }
+    }
+
     public static class PricingEngine {
         private static final double BASE_FARE = 5.0;
         private static final double PER_KM_RATE = 2.0;
@@ -1494,14 +2022,57 @@ public class UberDemo {
         }
     }
 
-    public record Trip(
-        String tripId,
-        String riderId,
-        String driverId,
-        Location pickup,
-        Location drop,
-        double fare
-    ) {}
+    public enum TripStatus { REQUESTED, ACCEPTED, DRIVER_ARRIVED, IN_TRIP, COMPLETED, CANCELLED }
+
+    public interface TripListener {
+        void onStatus(Trip trip, TripStatus status);
+    }
+
+    public static class Trip {
+        private final String riderId;
+        private final Driver driver;
+        private final double fare;
+        private final List<TripListener> listeners;
+        private TripStatus status = TripStatus.REQUESTED;
+        private Location location;
+
+        private Trip(String riderId, Driver driver, double fare, Location pickup, List<TripListener> listeners) {
+            this.riderId = riderId;
+            this.driver = driver;
+            this.fare = fare;
+            this.location = pickup;
+            this.listeners = listeners;
+        }
+
+        public String riderId() { return riderId; }
+        public String driverId() { return driver.getDriverId(); }
+        public double fare() { return fare; }
+        public synchronized Location location() { return location; }
+
+        public synchronized void updateLocation(Location location) {
+            if (status != TripStatus.IN_TRIP) throw new IllegalStateException("Trip not in progress.");
+            this.location = location;
+            notifyListeners();
+        }
+
+        public synchronized void advance(TripStatus next) {
+            boolean allowed = switch (status) {
+                case REQUESTED -> next == TripStatus.ACCEPTED || next == TripStatus.CANCELLED;
+                case ACCEPTED -> next == TripStatus.DRIVER_ARRIVED || next == TripStatus.CANCELLED;
+                case DRIVER_ARRIVED -> next == TripStatus.IN_TRIP || next == TripStatus.CANCELLED;
+                case IN_TRIP -> next == TripStatus.COMPLETED;
+                case COMPLETED, CANCELLED -> false;
+            };
+            if (!allowed) throw new IllegalStateException("Invalid trip transition.");
+            status = next;
+            if (next == TripStatus.COMPLETED || next == TripStatus.CANCELLED) driver.finishTrip();
+            notifyListeners();
+        }
+
+        private void notifyListeners() {
+            for (TripListener listener : listeners) listener.onStatus(this, status);
+        }
+    }
 
     public static class RideDispatchService {
         private final List<Driver> drivers = new CopyOnWriteArrayList<>();
@@ -1511,17 +2082,25 @@ public class UberDemo {
             this.matchingStrategy = matchingStrategy;
         }
 
+        private final List<TripListener> listeners = new CopyOnWriteArrayList<>();
+
+        public void addListener(TripListener listener) { listeners.add(listener); }
+
         public void registerDriver(Driver driver) { drivers.add(driver); }
 
-        public synchronized Trip requestRide(String riderId, Location pickup, Location drop, double surge) {
+        public synchronized Trip requestRide(String riderId, Location pickup, Location drop, int waitingRiders, Fare pricing) {
+            long available = drivers.stream().filter(d -> d.getStatus() == DriverStatus.AVAILABLE).count();
+            double surge = Math.max(1, waitingRiders / (double) Math.max(1, available));
+            double fare = pricing.price(pickup, drop, surge);
             Optional<Driver> matchedDriver = matchingStrategy.match(pickup, drivers);
             if (matchedDriver.isEmpty() || !matchedDriver.get().tryAssign()) {
                 throw new IllegalStateException("No available drivers nearby. Please try again.");
             }
 
-            double fare = PricingEngine.calculateFare(pickup, drop, surge);
-            String tripId = "TRIP-" + UUID.randomUUID().toString().substring(0, 8);
-            return new Trip(tripId, riderId, matchedDriver.get().getDriverId(), pickup, drop, fare);
+            Trip trip = new Trip(riderId, matchedDriver.orElseThrow(), fare, pickup, List.copyOf(listeners));
+            trip.notifyListeners();
+            trip.advance(TripStatus.ACCEPTED);
+            return trip;
         }
     }
 }
@@ -1530,17 +2109,25 @@ public class UberDemo {
 #### Output
 
 ```text
-Assigned driver: driver-1; fare: 17.49
+rider-1: REQUESTED
+rider-1: ACCEPTED
+Assigned driver: driver-2; fare: 22.49
+rider-1: DRIVER_ARRIVED
+rider-1: IN_TRIP
+rider-1: IN_TRIP
+Updated trip location: Location[latitude=40.03, longitude=-74.0]
+rider-1: COMPLETED
+rider-2: REQUESTED
+rider-2: ACCEPTED
+rider-2: CANCELLED
 ```
 
 #### What the Ride-Sharing methods do
 
-- `UberDemo.main(args)` registers two drivers, requests a ride, and prints the selected driver's ID and estimated fare.
-- `Location` holds latitude and longitude. `distanceTo(other)` uses a simplified straight-line conversion to kilometers, not road distance. `DriverStatus` names the available, on-trip, and offline states. `Trip` records the trip ID, rider, driver, endpoints, and fare; it does not track trip lifecycle changes.
-- `Driver.tryAssign()` locks the driver while it checks for availability and changes the status to `ON_TRIP`. `getDriverId()`, `getLocation()`, `getRating()`, and `getStatus()` expose driver data; the getters do not take that lock.
-- `DriverMatchingStrategy.match(pickup, availableDrivers)` defines the matching contract. `NearestDriverStrategy` filters for available drivers and chooses the closest, returning an empty result if none match. It does not rank by rating or reserve a driver.
-- `PricingEngine.calculateFare(pickup, drop, surgeMultiplier)` adds a base fare and a per-kilometer charge, then applies surge pricing.
-- `RideDispatchService.registerDriver(driver)` adds a driver to a copy-on-write list. Synchronized `requestRide(riderId, pickup, drop, surge)` selects a candidate, tries to claim that driver, and returns the new trip. It throws if matching or assignment fails rather than retrying another driver.
+- `UberDemo.main(args)` excludes an offline driver, matches the highest-rated driver within five kilometers, prices toll and airport add-ons, and demonstrates location updates, completion, and cancellation.
+- `Location.distanceTo()` approximates straight-line distance. `DriverStatus` distinguishes available, on-trip, and offline; synchronized `Driver.tryAssign()`, `setOffline()`, and `finishTrip()` manage those transitions. Driver getters expose identification, rating, location, and status.
+- `DriverMatchingStrategy.match()` defines matching; `NearestDriverStrategy` selects by distance, and `HighestRatedNearby` selects by rating inside its radius. `Fare.price()` is implemented by `BaseFare`, which delegates to `PricingEngine.calculateFare()`, and decorated by `TollFare` and `AirportSurcharge`.
+- `RideDispatchService.registerDriver()` and `addListener()` configure supply and callbacks. `requestRide()` derives surge from waiting riders and available drivers and assigns one driver. `Trip.advance()` validates a `TripStatus` transition and releases the driver on completion or cancellation; `updateLocation()` accepts live locations only during a trip. `TripListener.onStatus()` receives both kinds of update.
 
 ---
 
@@ -1570,6 +2157,17 @@ public class FoodDeliveryDemo {
             new CartItem(new FoodItem("F2", "Iced tea", 3.00), 1)
         );
 
+        for (CartItem line : cart) foodOrders.restaurantService.addMenuItem("restaurant-1", line.item(), line.quantity());
+        System.out.println("Menu items: " + foodOrders.restaurantService.menu("restaurant-1").size());
+        foodOrders.paymentService.fund("customer-1", 24.00);
+        foodOrders.addObserver((customer, order, status) -> System.out.println(customer + " " + order + ": " + status));
+        try {
+            foodOrders.placeOrder("customer-1", "restaurant-1", cart);
+        } catch (IllegalStateException e) {
+            System.out.println("Rolled back: " + e.getMessage());
+        }
+        foodOrders.deliveryService.register("restaurant-1", new Courier("courier-far", 3.0));
+        foodOrders.deliveryService.register("restaurant-1", new Courier("courier-near", 1.0));
         FoodOrderFacade.OrderConfirmation confirmation = foodOrders.placeOrder("customer-1", "restaurant-1", cart);
         System.out.printf("Order %s assigned to %s; total: %.2f%n",
             confirmation.orderId(), confirmation.courierId(), confirmation.totalAmount());
@@ -1578,24 +2176,76 @@ public class FoodDeliveryDemo {
     public record FoodItem(String id, String name, double price) {}
     public record CartItem(FoodItem item, int quantity) {}
 
+    public interface CustomerObserver {
+        void onStatus(String customerId, String orderId, String status);
+    }
+
     public static class RestaurantService {
-        public boolean verifyMenuAvailability(String restaurantId, List<CartItem> items) {
-            return true; // Simplified: inventory confirmed
+        private record MenuStock(FoodItem item, int quantity) {}
+        private final Map<String, Map<String, MenuStock>> menus = new HashMap<>();
+
+        public void addMenuItem(String restaurantId, FoodItem item, int quantity) {
+            menus.computeIfAbsent(restaurantId, key -> new HashMap<>()).put(item.id(), new MenuStock(item, quantity));
         }
+
+        public List<FoodItem> menu(String restaurantId) {
+            return menus.getOrDefault(restaurantId, Map.of()).values().stream().map(MenuStock::item).toList();
+        }
+
+        public double reserve(String restaurantId, List<CartItem> cart, Map<String, Integer> held) {
+            if (cart.isEmpty()) throw new IllegalArgumentException("Cart is empty.");
+            Map<String, MenuStock> menu = menus.getOrDefault(restaurantId, Map.of());
+            for (CartItem line : cart) {
+                if (line.quantity() <= 0) throw new IllegalArgumentException("Invalid quantity.");
+                held.merge(line.item().id(), line.quantity(), Math::addExact);
+            }
+            double total = 0;
+            for (var entry : held.entrySet()) {
+                MenuStock item = menu.get(entry.getKey());
+                if (item == null || item.quantity() < entry.getValue()) throw new IllegalStateException("Selected items are out of stock.");
+                total += item.item().price() * entry.getValue();
+            }
+            adjust(restaurantId, held, -1);
+            return total;
+        }
+
+        public void adjust(String restaurantId, Map<String, Integer> held, int direction) {
+            held.forEach((id, quantity) -> menus.get(restaurantId).computeIfPresent(id,
+                (key, stock) -> new MenuStock(stock.item(), stock.quantity() + direction * quantity)));
+        }
+
         public void fireKitchenOrder(String restaurantId, String orderId, List<CartItem> items) {
             System.out.println("Kitchen preparing order " + orderId + " for restaurant " + restaurantId);
         }
     }
 
     public static class PaymentService {
+        private final Map<String, Double> balances = new HashMap<>();
+
+        public void fund(String customerId, double amount) { balances.merge(customerId, amount, Double::sum); }
+
         public boolean processPayment(String customerId, double amount) {
-            return amount > 0;
+            if (!(amount > 0) || !Double.isFinite(amount) || balances.getOrDefault(customerId, 0.0) < amount) return false;
+            fund(customerId, -amount);
+            return true;
         }
     }
 
+    public record Courier(String id, double distanceKm) {}
+
     public static class DeliveryPartnerService {
+        private final Map<String, List<Courier>> nearby = new HashMap<>();
+
+        public void register(String restaurantId, Courier courier) {
+            nearby.computeIfAbsent(restaurantId, key -> new ArrayList<>()).add(courier);
+        }
+
         public String assignNearestCourier(String restaurantId) {
-            return "COURIER-" + UUID.randomUUID().toString().substring(0, 6);
+            List<Courier> candidates = nearby.getOrDefault(restaurantId, List.of());
+            Courier nearest = candidates.stream().min(Comparator.comparingDouble(Courier::distanceKm))
+                .orElseThrow(() -> new IllegalStateException("No courier available."));
+            candidates.remove(nearest);
+            return nearest.id();
         }
     }
 
@@ -1607,27 +2257,40 @@ public class FoodDeliveryDemo {
 
         public record OrderConfirmation(String orderId, String courierId, double totalAmount) {}
 
-        public OrderConfirmation placeOrder(String customerId, String restaurantId, List<CartItem> cart) {
-            // 1. Verify availability
-            if (!restaurantService.verifyMenuAvailability(restaurantId, cart)) {
-                throw new IllegalStateException("Selected items are out of stock.");
+        private final List<CustomerObserver> observers = new CopyOnWriteArrayList<>();
+
+        public void addObserver(CustomerObserver observer) { observers.add(observer); }
+
+        public synchronized OrderConfirmation placeOrder(String customerId, String restaurantId, List<CartItem> cart) {
+            Map<String, Integer> held = new HashMap<>();
+            double total = restaurantService.reserve(restaurantId, cart, held);
+            boolean paid = false;
+            String courierId;
+            try {
+                paid = paymentService.processPayment(customerId, total);
+                if (!paid) throw new IllegalStateException("Payment processing failed.");
+                courierId = deliveryService.assignNearestCourier(restaurantId);
+            } catch (RuntimeException e) {
+                if (paid) paymentService.fund(customerId, total);
+                restaurantService.adjust(restaurantId, held, 1);
+                throw e;
             }
-
-            // 2. Calculate total
-            double total = cart.stream().mapToDouble(c -> c.item().price() * c.quantity()).sum();
-
-            // 3. Process payment
-            boolean paid = paymentService.processPayment(customerId, total);
-            if (!paid) throw new IllegalStateException("Payment processing failed.");
-
-            // 4. Fire order to restaurant kitchen
             String orderId = "ORD-" + UUID.randomUUID().toString().substring(0, 8);
+            notifyCustomer(customerId, orderId, "CONFIRMED");
             restaurantService.fireKitchenOrder(restaurantId, orderId, cart);
-
-            // 5. Assign delivery courier
-            String courierId = deliveryService.assignNearestCourier(restaurantId);
-
+            notifyCustomer(customerId, orderId, "PREPARING");
+            notifyCustomer(customerId, orderId, "COURIER_ASSIGNED");
             return new OrderConfirmation(orderId, courierId, total);
+        }
+
+        private void notifyCustomer(String customerId, String orderId, String status) {
+            for (CustomerObserver observer : observers) {
+                try {
+                    observer.onStatus(customerId, orderId, status);
+                } catch (RuntimeException e) {
+                    System.err.println("Customer notification failed: " + e.getMessage());
+                }
+            }
         }
     }
 }
@@ -1636,19 +2299,23 @@ public class FoodDeliveryDemo {
 #### Output
 
 ```text
-Kitchen preparing order ORD-97884e8a for restaurant restaurant-1
-Order ORD-97884e8a assigned to COURIER-2f6e75; total: 24.00
+Menu items: 2
+Rolled back: No courier available.
+customer-1 ORD-385ab8ef: CONFIRMED
+Kitchen preparing order ORD-385ab8ef for restaurant restaurant-1
+customer-1 ORD-385ab8ef: PREPARING
+customer-1 ORD-385ab8ef: COURIER_ASSIGNED
+Order ORD-385ab8ef assigned to courier-near; total: 24.00
 ```
 
-The order and courier IDs are randomly generated and change between runs.
+The order ID is randomly generated. Courier IDs are fixed in this example.
 
 #### What the Food Delivery methods do
 
-- `FoodDeliveryDemo.main(args)` builds a cart, places an order, and prints the total and courier assignment.
-- The `FoodItem` record stores menu item ID, name, and price. The `CartItem` record pairs a menu item with a quantity. The facade's `OrderConfirmation` record carries the order ID, courier ID, and total.
-- `RestaurantService.verifyMenuAvailability(restaurantId, items)` always returns true in this demo. `fireKitchenOrder(restaurantId, orderId, items)` prints a simulated kitchen instruction.
-- `PaymentService.processPayment(customerId, amount)` simulates approval for a positive total. `DeliveryPartnerService.assignNearestCourier(restaurantId)` returns a generated courier ID rather than doing a location search.
-- `FoodOrderFacade.placeOrder(customerId, restaurantId, cart)` checks availability, totals the items, requests payment, sends the kitchen instruction, and assigns a courier. The calls run synchronously; there is no transaction rollback or customer observer callback in the shown code.
+- `FoodDeliveryDemo.main(args)` lists menu items and attempts a checkout without couriers, then retries with couriers. The successful retry demonstrates that the first attempt returned both the stock and payment.
+- `FoodItem` stores a menu entry, `CartItem` a selected quantity, and `RestaurantService.MenuStock` a menu item with available quantity. `addMenuItem()` and `menu()` expose the restaurant catalog. `reserve()` validates grouped quantities and deducts stock, `adjust()` can restore it, and `fireKitchenOrder()` prints a kitchen ticket.
+- `PaymentService.fund()` updates demo balances; `processPayment()` debits a funded account. `DeliveryPartnerService.register()` stores `Courier` candidates by restaurant; `assignNearestCourier()` chooses and removes the closest one.
+- `FoodOrderFacade.addObserver()` registers customer callbacks. Synchronized `placeOrder()` reserves, charges, and allocates a courier; it restores stock and funds if checkout fails before confirmation. `notifyCustomer()` calls `CustomerObserver.onStatus()` for confirmation, preparation, and courier assignment; the returned `OrderConfirmation` contains order, courier, and total.
 
 ---
 
@@ -1675,19 +2342,43 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class InventoryCartDemo {
 
     public static void main(String[] args) {
-        ProductInventory inventory = new ProductInventory("SKU-1", 5);
+        try (ProductInventory inventory = new ProductInventory("SKU-1", 5)) {
+            runCart(inventory);
+        }
+    }
+
+    private static void runCart(ProductInventory inventory) {
+        Cart cart = new Cart();
+        cart.add(new CartLine(inventory.getSku(), 2, 25.00));
+        inventory.reserve("EXPIRES", 1, Duration.ofMillis(50));
+        System.out.println("Released expired " + inventory.getSku() + " units: " + inventory.awaitExpiry());
         String reservationId = "RES-1";
         if (inventory.reserve(reservationId, 2, Duration.ofMinutes(10))) {
             System.out.println("Stock after reservation: " + inventory.getStock());
             CartPriceCalculator pricing =
                 new FixedCouponDiscountDecorator(new PercentageDiscountDecorator(new BaseCartPrice(), 0.20), 5.00);
-            System.out.printf("Total after 20%% off and a 5.00 voucher: %.2f%n", pricing.calculateTotal(50.00));
+            System.out.printf("Total after 20%% off and a 5.00 voucher: %.2f%n", pricing.calculateTotal(cart.subtotal()));
             inventory.commit(reservationId);
             System.out.println("Stock after checkout: " + inventory.getStock());
         }
     }
 
-    public static class ProductInventory {
+    public record CartLine(String sku, int quantity, double unitPrice) {}
+
+    public static class Cart {
+        private final List<CartLine> lines = new ArrayList<>();
+        public void add(CartLine line) {
+            if (line.quantity() <= 0 || !Double.isFinite(line.unitPrice()) || line.unitPrice() < 0) {
+                throw new IllegalArgumentException("Invalid cart line.");
+            }
+            lines.add(line);
+        }
+        public double subtotal() { return lines.stream().mapToDouble(line -> line.quantity() * line.unitPrice()).sum(); }
+    }
+
+    public static class ProductInventory implements AutoCloseable {
+        private final ScheduledExecutorService sweeper = Executors.newSingleThreadScheduledExecutor();
+        private final CompletableFuture<Integer> firstExpiry = new CompletableFuture<>();
         private final String sku;
         private final AtomicInteger availableStock;
         private final ConcurrentHashMap<String, ReservationMetadata> activeReservations = new ConcurrentHashMap<>();
@@ -1699,24 +2390,58 @@ public class InventoryCartDemo {
         public ProductInventory(String sku, int initialStock) {
             this.sku = sku;
             this.availableStock = new AtomicInteger(initialStock);
+            sweeper.scheduleWithFixedDelay(this::releaseExpired, 25, 25, TimeUnit.MILLISECONDS);
         }
 
-        public boolean reserve(String reservationId, int quantity, Duration ttl) {
+        public String getSku() { return sku; }
+
+        public int awaitExpiry() {
+            return firstExpiry.orTimeout(5, TimeUnit.SECONDS).join();
+        }
+
+        @Override public void close() { sweeper.shutdownNow(); }
+
+        private synchronized void releaseExpired() {
+            int released = 0;
+            Iterator<ReservationMetadata> it = activeReservations.values().iterator();
+            while (it.hasNext()) {
+                ReservationMetadata reservation = it.next();
+                if (reservation.isExpired()) {
+                    it.remove();
+                    released += reservation.quantity();
+                }
+            }
+            if (released > 0) {
+                availableStock.addAndGet(released);
+                firstExpiry.complete(released);
+            }
+        }
+
+        public synchronized boolean reserve(String reservationId, int quantity, Duration ttl) {
+            if (quantity <= 0 || ttl.isNegative() || ttl.isZero() || activeReservations.containsKey(reservationId)) {
+                throw new IllegalArgumentException("Invalid or duplicate reservation.");
+            }
+            Instant expiresAt = Instant.now().plus(ttl);
             while (true) {
                 int current = availableStock.get();
                 if (current < quantity) return false;
                 if (availableStock.compareAndSet(current, current - quantity)) {
-                    activeReservations.put(reservationId, new ReservationMetadata(quantity, Instant.now().plus(ttl)));
+                    activeReservations.put(reservationId, new ReservationMetadata(quantity, expiresAt));
                     return true;
                 }
             }
         }
 
-        public void commit(String reservationId) {
-            activeReservations.remove(reservationId);
+        public synchronized void commit(String reservationId) {
+            ReservationMetadata reservation = activeReservations.remove(reservationId);
+            if (reservation == null) throw new IllegalStateException("No live reservation.");
+            if (reservation.isExpired()) {
+                availableStock.addAndGet(reservation.quantity());
+                throw new IllegalStateException("Reservation expired.");
+            }
         }
 
-        public void rollback(String reservationId) {
+        public synchronized void rollback(String reservationId) {
             ReservationMetadata meta = activeReservations.remove(reservationId);
             if (meta != null) {
                 availableStock.addAndGet(meta.quantity());
@@ -1772,6 +2497,7 @@ public class InventoryCartDemo {
 #### Output
 
 ```text
+Released expired SKU-1 units: 1
 Stock after reservation: 3
 Total after 20% off and a 5.00 voucher: 35.00
 Stock after checkout: 3
@@ -1779,10 +2505,10 @@ Stock after checkout: 3
 
 #### What the Inventory and Shopping Cart methods do
 
-- `InventoryCartDemo.main(args)` holds two units, calculates a stacked discount, and commits the reservation.
-- `ProductInventory` tracks stock for one SKU. `reserve(reservationId, quantity, ttl)` checks available stock and attempts an atomic compare-and-set decrement, retrying if another caller changes the count. On success it puts reservation metadata in a concurrent map. Those two updates are separate operations.
-- `ProductInventory.ReservationMetadata` records held quantity and expiry. `isExpired()` compares the expiry with the current time, but no code automatically releases expired holds. `commit(reservationId)` removes the hold without restoring stock; `rollback(reservationId)` removes it and restores the recorded quantity if found. `getStock()` reads the current atomic count.
-- `CartPriceCalculator.calculateTotal(subtotal)` defines the pricing contract. `BaseCartPrice` returns the subtotal unchanged. `PercentageDiscountDecorator` applies a percentage to its wrapped result, and `FixedCouponDiscountDecorator` subtracts a fixed amount from its wrapped result, stopping at zero. The order of wrapping determines which discount applies first.
+- `InventoryCartDemo.main(args)` builds a cart line, waits for a short hold to return stock, and prices and commits a separate checkout.
+- `CartLine` stores SKU, quantity, and unit price. `Cart.add()` validates and stores lines; `subtotal()` totals their extended prices. `ProductInventory.getSku()` identifies the stocked product.
+- `ProductInventory.reserve()` validates quantity, ID, and lifetime before deducting stock. `ReservationMetadata.isExpired()` checks the deadline. `releaseExpired()` periodically removes expired holds and restores stock. Synchronization makes expiry, `commit()`, and `rollback()` mutually exclusive; an expired reservation cannot be committed. `awaitExpiry()` demonstrates actual background restoration, `getStock()` reads available units, and `close()` stops cleanup.
+- `CartPriceCalculator.calculateTotal()` defines the pricing contract. `BaseCartPrice` returns the subtotal; `PercentageDiscountDecorator` and `FixedCouponDiscountDecorator` apply stacked rules in wrapper order.
 
 ---
 
@@ -1813,6 +2539,7 @@ import java.util.concurrent.ThreadLocalRandom;
 public class SnakeAndLadderDemo {
 
     public static void main(String[] args) {
+        System.out.println("Two standard dice rolled: " + new MultiDice(2, new StandardDice()).roll());
         Player alice = new Player("Alice");
         Player bob = new Player("Bob");
         Deque<Integer> rolls = new ArrayDeque<>(List.of(3, 4, 5, 6, 5));
@@ -1823,6 +2550,13 @@ public class SnakeAndLadderDemo {
             game.playTurn();
             System.out.printf("Positions: Alice=%d, Bob=%d%n", alice.getPosition(), bob.getPosition());
         }
+        Player tester = new Player("Tester");
+        Player next = new Player("Next");
+        Deque<Integer> sixes = new ArrayDeque<>(List.of(6, 6, 6, 2));
+        SnakeAndLadderGame bonus = new SnakeAndLadderGame(100, List.of(), List.of(tester, next), sixes::removeFirst, true);
+        for (int i = 0; i < 4; i++) bonus.playTurn();
+        System.out.println("Position after three consecutive sixes: " + tester.getPosition());
+        System.out.println("Next player's position: " + next.getPosition());
     }
 
     public record Jump(int start, int end) {
@@ -1853,15 +2587,34 @@ public class SnakeAndLadderDemo {
         }
     }
 
+    public record MultiDice(int count, DiceStrategy die) implements DiceStrategy {
+        public MultiDice {
+            if (count < 1) throw new IllegalArgumentException("At least one die is required.");
+        }
+
+        @Override public int roll() {
+            int sum = 0;
+            for (int i = 0; i < count; i++) sum += die.roll();
+            return sum;
+        }
+    }
+
     public static class SnakeAndLadderGame {
         private final int boardSize;
         private final Map<Integer, Integer> jumps = new HashMap<>();
         private final Deque<Player> players = new ArrayDeque<>();
         private final DiceStrategy dice;
         private Player winner = null;
+        private final boolean bonusSixes;
+        private int consecutiveSixes;
 
         public SnakeAndLadderGame(int boardSize, List<Jump> jumpList, List<Player> playerList, DiceStrategy dice) {
+            this(boardSize, jumpList, playerList, dice, false);
+        }
+
+        public SnakeAndLadderGame(int boardSize, List<Jump> jumpList, List<Player> playerList, DiceStrategy dice, boolean bonusSixes) {
             this.boardSize = boardSize;
+            this.bonusSixes = bonusSixes;
             for (Jump j : jumpList) jumps.put(j.start(), j.end());
             players.addAll(playerList);
             this.dice = dice;
@@ -1874,6 +2627,11 @@ public class SnakeAndLadderDemo {
 
             Player current = players.pollFirst();
             int roll = dice.roll();
+            if (bonusSixes && roll == 6 && ++consecutiveSixes == 3) {
+                consecutiveSixes = 0;
+                players.addLast(current);
+                return;
+            }
             int nextPos = current.getPosition() + roll;
 
             if (nextPos <= boardSize) {
@@ -1889,7 +2647,12 @@ public class SnakeAndLadderDemo {
                     return;
                 }
             }
-            players.addLast(current); // Requeue for next turn
+            if (bonusSixes && roll == 6) {
+                players.addFirst(current);
+            } else {
+                consecutiveSixes = 0;
+                players.addLast(current);
+            }
         }
 
         public Player getWinner() { return winner; }
@@ -1900,21 +2663,25 @@ public class SnakeAndLadderDemo {
 #### Output
 
 ```text
+Two standard dice rolled: 9
 Positions: Alice=90, Bob=0
 Positions: Alice=90, Bob=1
 Positions: Alice=95, Bob=1
 Positions: Alice=95, Bob=7
 🎉 Player Alice wins the game!
 Positions: Alice=100, Bob=7
+Position after three consecutive sixes: 12
+Next player's position: 2
 ```
+
+The two-dice roll is random; the scripted game and bonus-rule example are repeatable.
 
 #### What the Snake and Ladder methods do
 
-- `SnakeAndLadderDemo.main(args)` uses a scripted sequence of rolls to show both a snake and a ladder, then plays until Alice wins.
-- `Jump` records start and end squares and rejects identical endpoints. `isSnake()` identifies downward jumps; `isLadder()` identifies upward jumps.
-- `Player` stores a name and position starting at zero. `getName()` and `getPosition()` read them; `setPosition(position)` records a move.
-- `DiceStrategy.roll()` defines how to obtain a roll. `StandardDice` supplies a random roll from one to six, but the demo injects `rolls::removeFirst` so the example is repeatable.
-- `SnakeAndLadderGame` indexes jumps by starting square and queues players in turn order. `playTurn()` takes the next player and rolls; an overshoot leaves the player in place, a landing may apply a jump, and reaching the last square declares the winner. Otherwise the player goes to the back of the queue. `isGameOver()` reports whether a winner exists; `getWinner()` returns that player or `null`. The game is driven one turn at a time and does not synchronize its mutable state.
+- `SnakeAndLadderDemo.main(args)` rolls two dice, runs the original scripted game, and separately demonstrates the optional three-sixes rule.
+- `Jump` holds the start and end and rejects identical squares; `isSnake()` and `isLadder()` classify direction. `Player` owns a name and mutable board position, with basic getters and `setPosition()`.
+- `DiceStrategy.roll()` defines a source of rolls. `StandardDice` uses a fair six-sided roll; `MultiDice` sums the configured number of rolls. The demo also uses method references for scripted rolls.
+- `SnakeAndLadderGame.playTurn()` applies the exact-finish and jump rules and rotates the players. With bonus sixes enabled, the first two consecutive sixes give extra rolls; the third forfeits its move. `isGameOver()` and `getWinner()` expose the result.
 
 ---
 
@@ -1944,11 +2711,31 @@ public class ChessDemo {
         board[2][2] = rook;
 
         MoveCommand move = new MoveCommand(board, new Spot(0, 1), new Spot(2, 2));
-        if (move.execute()) {
+        MoveHistory history = new MoveHistory();
+        if (history.play(move)) {
             System.out.println("White knight captured black rook: " + rook.isKilled());
-            move.undo();
+            history.undo();
             System.out.println("Black rook restored: " + (board[2][2] == rook && !rook.isKilled()));
+            System.out.println("Capture replayed: " + history.redo());
         }
+
+        Piece[][] checkBoard = new Piece[8][8];
+        checkBoard[0][4] = new King(Color.WHITE);
+        checkBoard[7][4] = new Rook(Color.BLACK);
+        checkBoard[4][4] = new Bishop(Color.WHITE);
+        System.out.println("Blocked rook check: " + isInCheck(checkBoard, Color.WHITE));
+        checkBoard[4][4] = null;
+        System.out.println("Open rook check: " + isInCheck(checkBoard, Color.WHITE));
+        checkBoard[0][4] = null;
+        checkBoard[1][0] = new Pawn(Color.WHITE);
+        checkBoard[5][0] = new Queen(Color.WHITE);
+        System.out.println("Pawn advances: " + history.play(new MoveCommand(checkBoard, new Spot(1, 0), new Spot(3, 0))));
+        System.out.println("Queen moves diagonally: " + history.play(new MoveCommand(checkBoard, new Spot(5, 0), new Spot(6, 1))));
+        checkBoard[0][4] = new King(Color.WHITE);
+        System.out.println("King steps out of check: " + history.play(new MoveCommand(checkBoard, new Spot(0, 4), new Spot(0, 3))));
+        System.out.println("Invalid destination allowed: " + history.play(new MoveCommand(checkBoard, new Spot(0, 3), new Spot(8, 3))));
+        checkBoard[3][6] = new Bishop(Color.BLACK);
+        System.out.println("Bishop moves diagonally: " + history.play(new MoveCommand(checkBoard, new Spot(3, 6), new Spot(2, 5))));
     }
 
     public enum Color { WHITE, BLACK }
@@ -1989,6 +2776,102 @@ public class ChessDemo {
         }
     }
 
+    public static class King extends Piece {
+        public King(Color color) { super(color); }
+        @Override public boolean canMove(Spot start, Spot end, Piece target) {
+            return (target == null || target.getColor() != getColor())
+                && Math.max(Math.abs(start.row() - end.row()), Math.abs(start.col() - end.col())) == 1;
+        }
+    }
+
+    public static class Bishop extends Piece {
+        public Bishop(Color color) { super(color); }
+        @Override public boolean canMove(Spot start, Spot end, Piece target) {
+            return (target == null || target.getColor() != getColor())
+                && Math.abs(start.row() - end.row()) == Math.abs(start.col() - end.col());
+        }
+    }
+
+    public static class Queen extends Piece {
+        public Queen(Color color) { super(color); }
+        @Override public boolean canMove(Spot start, Spot end, Piece target) {
+            int rows = Math.abs(start.row() - end.row());
+            int cols = Math.abs(start.col() - end.col());
+            return (target == null || target.getColor() != getColor()) && (rows == 0 || cols == 0 || rows == cols);
+        }
+    }
+
+    public static class Pawn extends Piece {
+        public Pawn(Color color) { super(color); }
+        @Override public boolean canMove(Spot start, Spot end, Piece target) {
+            int direction = getColor() == Color.WHITE ? 1 : -1;
+            int rows = end.row() - start.row();
+            int cols = Math.abs(end.col() - start.col());
+            if (target != null) return target.getColor() != getColor() && rows == direction && cols == 1;
+            int home = getColor() == Color.WHITE ? 1 : 6;
+            return cols == 0 && (rows == direction || start.row() == home && rows == 2 * direction);
+        }
+    }
+
+    private static boolean clearPath(Piece[][] board, Spot start, Spot end) {
+        int dr = Integer.compare(end.row(), start.row());
+        int dc = Integer.compare(end.col(), start.col());
+        for (int row = start.row() + dr, col = start.col() + dc;
+                row != end.row() || col != end.col(); row += dr, col += dc) {
+            if (board[row][col] != null) return false;
+        }
+        return true;
+    }
+
+    private static boolean canReach(Piece[][] board, Spot start, Spot end) {
+        if (!start.isValid() || !end.isValid() || start.equals(end)) return false;
+        Piece piece = board[start.row()][start.col()];
+        return piece != null && piece.canMove(start, end, board[end.row()][end.col()])
+            && (piece instanceof Knight || clearPath(board, start, end));
+    }
+
+    public static boolean isInCheck(Piece[][] board, Color color) {
+        for (int row = 0; row < 8; row++) {
+            for (int col = 0; col < 8; col++) {
+                if (!(board[row][col] instanceof King king) || king.getColor() != color) continue;
+                Spot target = new Spot(row, col);
+                for (int r = 0; r < 8; r++) {
+                    for (int c = 0; c < 8; c++) {
+                        Piece enemy = board[r][c];
+                        if (enemy != null && enemy.getColor() != color && canReach(board, new Spot(r, c), target)) return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    public static class MoveHistory {
+        private final Deque<ChessCommand> past = new ArrayDeque<>();
+        private final Deque<ChessCommand> future = new ArrayDeque<>();
+
+        public boolean play(ChessCommand command) {
+            if (!command.execute()) return false;
+            past.push(command);
+            future.clear();
+            return true;
+        }
+
+        public boolean undo() {
+            if (past.isEmpty()) return false;
+            ChessCommand command = past.pop();
+            command.undo();
+            future.push(command);
+            return true;
+        }
+
+        public boolean redo() {
+            if (future.isEmpty() || !future.peek().execute()) return false;
+            past.push(future.pop());
+            return true;
+        }
+    }
+
     // Command Pattern for Undoable Moves
     public interface ChessCommand {
         boolean execute();
@@ -2009,15 +2892,19 @@ public class ChessDemo {
 
         @Override
         public boolean execute() {
+            if (!canReach(board, start, end)) return false;
             Piece moving = board[start.row()][start.col()];
-            if (moving == null) return false;
 
             capturedPiece = board[end.row()][end.col()];
-            if (!moving.canMove(start, end, capturedPiece)) return false;
+            if (capturedPiece instanceof King) return false;
 
             if (capturedPiece != null) capturedPiece.setKilled(true);
             board[end.row()][end.col()] = moving;
             board[start.row()][start.col()] = null;
+            if (isInCheck(board, moving.getColor())) {
+                undo();
+                return false;
+            }
             return true;
         }
 
@@ -2037,15 +2924,22 @@ public class ChessDemo {
 ```text
 White knight captured black rook: true
 Black rook restored: true
+Capture replayed: true
+Blocked rook check: false
+Open rook check: true
+Pawn advances: true
+Queen moves diagonally: true
+King steps out of check: true
+Invalid destination allowed: false
+Bishop moves diagonally: true
 ```
 
 #### What the Chess methods do
 
-- `ChessDemo.main(args)` places a white knight and black rook, executes a knight capture, and undoes it.
-- `Color` distinguishes the two sides. `Spot` records a row and column; `isValid()` checks whether both coordinates are within the eight-by-eight board.
-- `Piece` stores the color and captured flag, exposed by `getColor()`, `isKilled()`, and `setKilled(killed)`. Its `canMove(start, end, destinationPiece)` contract is implemented by each piece.
-- `Rook.canMove(...)` checks for a shared row or column but does not inspect intervening squares. `Knight.canMove(...)` checks for the two-by-one displacement. Both reject a destination occupied by a friendly piece. These are the only pieces implemented in this snippet.
-- `ChessCommand` defines `execute()` and `undo()`. `MoveCommand.execute()` reads the source, checks the piece rule, marks a captured piece, and updates the two squares. `undo()` reverses a successful move and restores the captured piece and its flag. The command assumes valid coordinates and does not enforce turns, check, or move history.
+- `ChessDemo.main(args)` captures and restores a piece, redoes the capture, demonstrates blocked and open lines of check, exercises movement for the new pieces, and rejects an off-board move.
+- `Color` identifies the two sides. `Spot.isValid()` checks board coordinates. `Piece` exposes color and capture state and defines `canMove()`: `Rook` moves orthogonally; `Bishop` diagonally; `Queen` either way; `Knight` jumps in an L; `King` moves one square; `Pawn` moves forward and captures diagonally.
+- `canReach()` validates coordinates, geometry, and intervening squares through `clearPath()`; knights skip that path check. `isInCheck()` checks whether an enemy attacks the selected king. The demo does not implement special moves or a full checkmate/stalemate engine.
+- `ChessCommand` defines `execute()` and `undo()`. `MoveCommand` applies a valid move, rolls it back if it leaves the mover in check, and restores any captured piece on undo. `MoveHistory.play()` records successful moves, `undo()` reverses the last move, and `redo()` replays the most recently undone move.
 
 ---
 
@@ -2065,11 +2959,24 @@ Design a generalized N × N Tic-Tac-Toe game engine:
 #### Production-Ready Java Implementation
 
 ```java
+import java.util.HashSet;
+import java.util.Set;
+
 public class TicTacToeDemo {
 
     public static void main(String[] args) {
         TicTacToeEngine game = new TicTacToeEngine(3);
         game.makeMove(0, 0, PlayerPiece.X);
+        try {
+            game.makeMove(0, 0, PlayerPiece.O);
+        } catch (IllegalArgumentException e) {
+            System.out.println(e.getMessage());
+        }
+        try {
+            game.makeMove(0, 1, PlayerPiece.X);
+        } catch (IllegalArgumentException e) {
+            System.out.println(e.getMessage());
+        }
         game.makeMove(1, 0, PlayerPiece.O);
         game.makeMove(0, 1, PlayerPiece.X);
         game.makeMove(1, 1, PlayerPiece.O);
@@ -2095,10 +3002,13 @@ public class TicTacToeDemo {
         private final int[] colSums;
         private int diagSum = 0;
         private int antiDiagSum = 0;
-        private int totalMoves = 0;
+        private long totalMoves = 0;
+        private final Set<Long> occupied = new HashSet<>();
+        private PlayerPiece next = PlayerPiece.X;
         private boolean isFinished = false;
 
         public TicTacToeEngine(int size) {
+            if (size < 1) throw new IllegalArgumentException("Board size must be positive.");
             this.size = size;
             this.rowSums = new int[size];
             this.colSums = new int[size];
@@ -2110,7 +3020,7 @@ public class TicTacToeDemo {
          * 2 if Player O wins,
          * 0 if the game continues,
          * -1 if the game is a draw.
-         * Runs strictly in O(1) time and O(N) space.
+         * Uses a fixed number of win counters per move and a hash set of occupied squares.
          */
         public int makeMove(int row, int col, PlayerPiece piece) {
             if (isFinished) throw new IllegalStateException("Game already finished.");
@@ -2118,6 +3028,9 @@ public class TicTacToeDemo {
                 throw new IllegalArgumentException("Coordinate out of bounds.");
             }
 
+            if (piece != next) throw new IllegalArgumentException("It is " + next + "'s turn.");
+            if (!occupied.add((long) row * size + col)) throw new IllegalArgumentException("Square already occupied.");
+            next = piece == PlayerPiece.X ? PlayerPiece.O : PlayerPiece.X;
             int val = piece.getValue();
             rowSums[row] += val;
             colSums[col] += val;
@@ -2133,7 +3046,7 @@ public class TicTacToeDemo {
                 return piece == PlayerPiece.X ? 1 : 2;
             }
 
-            if (totalMoves == size * size) {
+            if (totalMoves == (long) size * size) {
                 isFinished = true;
                 return -1; // Draw
             }
@@ -2147,14 +3060,16 @@ public class TicTacToeDemo {
 #### Output
 
 ```text
+Square already occupied.
+It is O's turn.
 Game result: X wins
 ```
 
 #### What the Tic-Tac-Toe methods do
 
-- `TicTacToeDemo.main(args)` plays five moves on a three-by-three board and translates the returned result into text.
-- `PlayerPiece` represents `X` and `O`; `getValue()` returns plus one or minus one so each move can update the same counters.
-- `TicTacToeEngine(size)` initializes row and column counters and tracks both diagonals. `makeMove(row, col, piece)` rejects moves after the game ends and coordinates outside the board, then updates the relevant counters. It returns 1 for an X win, 2 for an O win, -1 for a draw, or 0 to continue. It checks a fixed number of counters per move. The caller must supply alternating moves on unused squares: the engine does not store occupancy or enforce turn order.
+- `TicTacToeDemo.main(args)` demonstrates rejection of an occupied square and an out-of-turn move before completing an X win.
+- `PlayerPiece.getValue()` maps X and O to plus and minus one. `TicTacToeEngine` validates the board size, tracks the next piece and occupied squares, and maintains row, column, and diagonal counters.
+- `makeMove()` rejects invalid, repeated, or out-of-order moves without changing the board, then updates the counters to determine a win, draw, or continuation. The win check still reads a fixed number of counters; occupancy storage grows with the number of moves.
 
 ---
 
@@ -2183,20 +3098,36 @@ Design a high-throughput, in-memory generic cache:
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
-public class ThreadSafeLruCache<K, V> {
+public class ThreadSafeLruCache<K, V> implements AutoCloseable {
 
     public static void main(String[] args) throws InterruptedException {
-        ThreadSafeLruCache<String, String> cache = new ThreadSafeLruCache<>(2);
+        try (ThreadSafeLruCache<String, String> cache = new ThreadSafeLruCache<>(2)) {
+            runLru(cache);
+        }
+        LfuCache<String, String> lfu = new LfuCache<>(2);
+        lfu.put("a", "Alpha");
+        lfu.put("b", "Beta");
+        lfu.get("a");
+        lfu.get("a");
+        lfu.get("b");
+        lfu.put("c", "Gamma");
+        System.out.println("LFU kept frequently used a: " + lfu.get("a"));
+        System.out.println("b after LFU eviction: " + lfu.get("b"));
+    }
+
+    private static void runLru(ThreadSafeLruCache<String, String> cache) {
         cache.put("a", "Alpha", null);
         cache.put("b", "Beta", null);
         System.out.println("Access a: " + cache.get("a"));
+        System.out.println("Read-only access to MRU a: " + cache.get("a"));
         cache.put("c", "Gamma", null);
         System.out.println("b after LRU eviction: " + cache.get("b"));
 
         cache.put("short-lived", "Temporary", Duration.ofMillis(50));
-        Thread.sleep(100);
+        System.out.println("Background expiry removed entries: " + cache.firstExpiry.orTimeout(5, TimeUnit.SECONDS).join());
         System.out.println("short-lived after TTL: " + cache.get("short-lived"));
     }
 
@@ -2224,14 +3155,48 @@ public class ThreadSafeLruCache<K, V> {
     private final Node<K, V> tail = new Node<>(null, null, null);
     private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
 
+    private final ScheduledExecutorService sweeper = Executors.newSingleThreadScheduledExecutor();
+    private final CompletableFuture<Integer> firstExpiry = new CompletableFuture<>();
+
     public ThreadSafeLruCache(int capacity) {
+        if (capacity < 1) throw new IllegalArgumentException("Capacity must be positive.");
         this.capacity = capacity;
         head.next = tail;
         tail.prev = head;
+        sweeper.scheduleWithFixedDelay(this::removeExpired, 25, 25, TimeUnit.MILLISECONDS);
     }
 
+    private void removeExpired() {
+        rwLock.writeLock().lock();
+        try {
+            int removed = 0;
+            Iterator<Node<K, V>> nodes = map.values().iterator();
+            while (nodes.hasNext()) {
+                Node<K, V> node = nodes.next();
+                if (node.isExpired()) {
+                    removeNode(node);
+                    nodes.remove();
+                    removed++;
+                }
+            }
+            if (removed > 0) firstExpiry.complete(removed);
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    @Override public void close() { sweeper.shutdownNow(); }
+
     public V get(K key) {
-        rwLock.writeLock().lock(); // Write lock needed because LRU order updates on read
+        rwLock.readLock().lock();
+        try {
+            Node<K, V> node = map.get(key);
+            if (node == null) return null;
+            if (node == head.next && !node.isExpired()) return node.value;
+        } finally {
+            rwLock.readLock().unlock();
+        }
+        rwLock.writeLock().lock();
         try {
             Node<K, V> node = map.get(key);
             if (node == null) return null;
@@ -2289,6 +3254,33 @@ public class ThreadSafeLruCache<K, V> {
         removeNode(node);
         addFirst(node);
     }
+    public static class LfuCache<K, V> {
+        private record Entry<V>(V value, long frequency) {}
+        private final int capacity;
+        private final Map<K, Entry<V>> entries = new LinkedHashMap<>();
+
+        public LfuCache(int capacity) {
+            if (capacity < 1) throw new IllegalArgumentException("Capacity must be positive.");
+            this.capacity = capacity;
+        }
+
+        public synchronized V get(K key) {
+            Entry<V> entry = entries.remove(key);
+            if (entry == null) return null;
+            entries.put(key, new Entry<>(entry.value(), entry.frequency() + 1));
+            return entry.value();
+        }
+
+        public synchronized void put(K key, V value) {
+            Entry<V> existing = entries.remove(key);
+            if (existing == null && entries.size() == capacity) {
+                K victim = entries.entrySet().stream()
+                    .min(Comparator.comparingLong(entry -> entry.getValue().frequency())).orElseThrow().getKey();
+                entries.remove(victim);
+            }
+            entries.put(key, new Entry<>(value, existing == null ? 1 : existing.frequency() + 1));
+        }
+    }
 }
 ```
 
@@ -2296,16 +3288,20 @@ public class ThreadSafeLruCache<K, V> {
 
 ```text
 Access a: Alpha
+Read-only access to MRU a: Alpha
 b after LRU eviction: null
+Background expiry removed entries: 1
 short-lived after TTL: null
+LFU kept frequently used a: Alpha
+b after LFU eviction: null
 ```
 
 #### What the LRU Cache methods do
 
-- `ThreadSafeLruCache.main(args)` makes one entry recently used, shows another being evicted, and shows an expired entry returning no value.
-- `ThreadSafeLruCache<K, V>` combines a key-to-node map with a doubly linked list, putting the most recently used item first. Its constructor sets capacity and links the two sentinel nodes. The private `Node<K, V>` stores key, value, optional expiry, and list links; `isExpired()` checks its timestamp.
-- `get(key)` returns `null` for a missing entry, removes an expired entry, or promotes and returns a current value. `put(key, value, ttl)` updates or inserts a value, evicting the least recently used entry if a new key would exceed capacity. A `null` TTL means no expiry; expired entries are checked lazily by `get`, not by a worker.
-- `addFirst(node)` inserts after the head sentinel, `removeNode(node)` unlinks a node, and `moveToHead(node)` combines the two. Both `get` and `put` hold the write lock because both can change list order, and both release it in `finally`. The code implements LRU, not LFU.
+- `ThreadSafeLruCache.main(args)` demonstrates LRU eviction, an already-MRU read, background TTL removal, and LFU retaining an older but more frequently accessed entry.
+- `ThreadSafeLruCache` combines a map and a doubly linked list of `Node` values. `Node.isExpired()` checks a deadline. `get()` takes the shared read lock for misses and live MRU hits, then rechecks under the write lock if a promotion or removal is needed. `put()` updates the map and recency order under the write lock.
+- `addFirst()`, `removeNode()`, and `moveToHead()` maintain the list. `removeExpired()` scans and removes expired nodes under the write lock; `close()` stops the scheduled sweep.
+- `LfuCache` uses `Entry` records for values and access counts. Its synchronized `get()` counts hits; `put()` scans for the lowest frequency when full, breaking ties in favor of evicting the oldest entry at that frequency. The standalone LFU example does not use TTL.
 
 ---
 
@@ -2329,7 +3325,7 @@ import java.util.concurrent.locks.ReentrantLock;
 
 public class RateLimiterDemo {
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws InterruptedException {
         RateLimiter bucket = new TokenBucketRateLimiter(2, 1.0);
         RateLimiter window = new SlidingWindowLogRateLimiter(2, 1000);
 
@@ -2337,6 +3333,9 @@ public class RateLimiterDemo {
         List<Boolean> windowResults = List.of(window.allowRequest(), window.allowRequest(), window.allowRequest());
         System.out.println("Token bucket: " + bucketResults);
         System.out.println("Sliding window: " + windowResults);
+        Thread.sleep(1100);
+        System.out.println("Token bucket after refill: " + bucket.allowRequest());
+        System.out.println("Sliding window after expiry: " + window.allowRequest());
     }
 
     public interface RateLimiter {
@@ -2427,16 +3426,17 @@ public class RateLimiterDemo {
 ```text
 Token bucket: [true, true, false]
 Sliding window: [true, true, false]
+Token bucket after refill: true
+Sliding window after expiry: true
 ```
 
 Results depend on elapsed time between requests. This run made all three requests in quick succession.
 
 #### What the Rate Limiter methods do
 
-- `RateLimiterDemo.main(args)` submits three quick requests to each strategy and prints which ones were allowed.
-- `RateLimiter.allowRequest()` defines the shared decision: return true for an accepted request and false for a rejected one.
-- `TokenBucketRateLimiter` starts with a full bucket at the configured capacity. `refill()` adds tokens based on elapsed monotonic time, capped at capacity. `allowRequest()` locks across refill and admission, consuming one token if at least one is available.
-- `SlidingWindowLogRateLimiter` stores accepted request timestamps for the configured window. `allowRequest()` locks while it removes timestamps outside that window, checks the remaining count, and records the timestamp of an accepted request. The lock protects this compound operation even though the queue itself is concurrent.
+- `RateLimiterDemo.main(args)` sends a burst to both limiters, waits for recovery, and tries both again.
+- `RateLimiter.allowRequest()` is the decision contract. `TokenBucketRateLimiter.refill()` derives available tokens from elapsed monotonic time; `allowRequest()` protects refill and token consumption with one lock.
+- `SlidingWindowLogRateLimiter.allowRequest()` removes old timestamps, checks the remaining count, and records an accepted request under one lock. The queue is concurrent, but the lock keeps the whole admission decision atomic.
 
 ---
 
@@ -2462,26 +3462,65 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public class PubSubBrokerDemo {
 
-    public static void main(String[] args) throws InterruptedException {
-        Topic orders = new Topic("orders");
-        try {
-            ConsumerGroup group = new ConsumerGroup("order-notifications");
-            group.addSubscriber(new Subscriber() {
-                @Override public String getId() { return "subscriber-1"; }
+    public static void main(String[] args) {
+        try (Broker broker = new Broker()) {
+            Topic orders = broker.createTopic("orders", 4);
+            Topic payments = broker.createTopic("payments", 4);
+            CountDownLatch delivered = new CountDownLatch(3);
+            Map<String, ConsumerGroup> groups = new TreeMap<>();
+            for (var entry : Map.of("orders-a", orders, "orders-b", orders, "payments-a", payments).entrySet()) {
+                ConsumerGroup group = new ConsumerGroup(entry.getKey(), entry.getValue().capacity);
+                groups.put(group.getGroupId(), group);
+                group.addSubscriber(new Subscriber() {
+                    @Override public String getId() { return entry.getKey(); }
 
-                @Override public void onMessage(Message message) {
-                    System.out.println(getId() + " received: " + message.payload());
-                }
-            });
-            orders.registerConsumerGroup(group);
-            orders.publish(new Message("MSG-1", "Order ORD-1 created", Instant.now()));
-        } finally {
-            orders.dispatcherPool.shutdown();
+                    @Override public void onMessage(Message message) {
+                        System.out.println(entry.getValue().topicName + "/" + getId() + ": " + message.payload());
+                        delivered.countDown();
+                    }
+                });
+                entry.getValue().registerConsumerGroup(group);
+            }
+            broker.publish("orders", new Message("MSG-1", "Order created", Instant.now()));
+            broker.publish("payments", new Message("MSG-2", "Payment received", Instant.now()));
+            if (!delivered.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Delivery timed out.");
+            groups.forEach((id, group) -> System.out.println(id + " offset: " + group.getOffset()));
+            showBackpressure(broker);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
         }
+    }
 
-        if (!orders.dispatcherPool.awaitTermination(5, TimeUnit.SECONDS)) {
-            orders.dispatcherPool.shutdownNow();
-            throw new IllegalStateException("Timed out waiting for message delivery.");
+    private static void showBackpressure(Broker broker) throws InterruptedException {
+        Topic topic = broker.createTopic("bounded", 1);
+        ConsumerGroup group = new ConsumerGroup("slow", 1);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        group.addSubscriber(new Subscriber() {
+            @Override public String getId() { return "slow-subscriber"; }
+            @Override public void onMessage(Message message) {
+                started.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+        topic.registerConsumerGroup(group);
+        try {
+            topic.publish(new Message("1", "In progress", Instant.now()));
+            if (!started.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Subscriber did not start.");
+            topic.publish(new Message("2", "Queued", Instant.now()));
+            try {
+                topic.publish(new Message("3", "Rejected", Instant.now()));
+                throw new AssertionError("Accepted a message with a full inbox.");
+            } catch (IllegalStateException e) {
+                System.out.println("Backpressure: " + e.getMessage());
+            }
+        } finally {
+            release.countDown();
         }
     }
 
@@ -2496,50 +3535,103 @@ public class PubSubBrokerDemo {
         private final String groupId;
         private final List<Subscriber> subscribers = new CopyOnWriteArrayList<>();
         private final AtomicLong offset = new AtomicLong(0);
+        private final BlockingQueue<Message> inbox;
+        private boolean registered;
 
-        public ConsumerGroup(String groupId) { this.groupId = groupId; }
+        public ConsumerGroup(String groupId, int capacity) {
+            this.groupId = groupId;
+            this.inbox = new ArrayBlockingQueue<>(capacity);
+        }
         public void addSubscriber(Subscriber sub) { subscribers.add(sub); }
         public List<Subscriber> getSubscribers() { return subscribers; }
         public AtomicLong getOffset() { return offset; }
         public String getGroupId() { return groupId; }
     }
 
-    public static class Topic {
+    public static class Topic implements AutoCloseable {
         private final String topicName;
-        private final List<Message> messageLog = new CopyOnWriteArrayList<>();
-        private final Map<String, ConsumerGroup> consumerGroups = new ConcurrentHashMap<>();
+        private final int capacity;
+        private final Map<String, ConsumerGroup> consumerGroups = new HashMap<>();
         private final ExecutorService dispatcherPool = Executors.newCachedThreadPool();
+        private volatile boolean running = true;
 
-        public Topic(String name) { this.topicName = name; }
-
-        public void registerConsumerGroup(ConsumerGroup group) {
-            consumerGroups.put(group.getGroupId(), group);
+        public Topic(String name, int capacity) {
+            if (capacity < 1) throw new IllegalArgumentException("Capacity must be positive.");
+            this.topicName = name;
+            this.capacity = capacity;
         }
 
-        public void publish(Message message) {
-            messageLog.add(message);
-            // Dispatch asynchronously to each registered consumer group
-            for (ConsumerGroup group : consumerGroups.values()) {
+        public synchronized void registerConsumerGroup(ConsumerGroup group) {
+            synchronized (group) {
+                if (!running || group.registered || consumerGroups.containsKey(group.getGroupId())) {
+                    throw new IllegalStateException("Cannot register this consumer group.");
+                }
+                group.registered = true;
+                consumerGroups.put(group.getGroupId(), group);
                 dispatcherPool.submit(() -> dispatchToGroup(group));
             }
         }
 
-        private void dispatchToGroup(ConsumerGroup group) {
-            while (true) {
-                int currentOffset = (int) group.getOffset().get();
-                if (currentOffset >= messageLog.size()) break;
+        public synchronized void publish(Message message) {
+            Objects.requireNonNull(message);
+            if (!running) throw new IllegalStateException("Topic closed.");
+            if (consumerGroups.values().stream().anyMatch(group -> group.inbox.remainingCapacity() == 0)) {
+                throw new IllegalStateException("A consumer inbox is full.");
+            }
+            for (ConsumerGroup group : consumerGroups.values()) group.inbox.add(message);
+        }
 
-                Message msg = messageLog.get(currentOffset);
-                if (group.getOffset().compareAndSet(currentOffset, currentOffset + 1)) {
-                    // Round-robin dispatch among group subscribers
-                    List<Subscriber> subs = group.getSubscribers();
-                    if (!subs.isEmpty()) {
-                        Subscriber target = subs.get(currentOffset % subs.size());
-                        target.onMessage(msg);
+        private void dispatchToGroup(ConsumerGroup group) {
+            try {
+                while (running || !group.inbox.isEmpty()) {
+                    Message message = group.inbox.poll(50, TimeUnit.MILLISECONDS);
+                    if (message == null) continue;
+                    long offset = group.getOffset().getAndIncrement();
+                    List<Subscriber> subscribers = List.copyOf(group.getSubscribers());
+                    if (subscribers.isEmpty()) continue;
+                    Subscriber subscriber = subscribers.get((int) (offset % subscribers.size()));
+                    try {
+                        subscriber.onMessage(message);
+                    } catch (RuntimeException e) {
+                        System.err.println("Subscriber " + subscriber.getId() + " failed: " + e.getMessage());
                     }
                 }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
         }
+
+        @Override public void close() {
+            synchronized (this) {
+                running = false;
+                dispatcherPool.shutdown();
+            }
+            try {
+                if (!dispatcherPool.awaitTermination(5, TimeUnit.SECONDS)) dispatcherPool.shutdownNow();
+            } catch (InterruptedException e) {
+                dispatcherPool.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    public static class Broker implements AutoCloseable {
+        private final Map<String, Topic> topics = new HashMap<>();
+
+        public Topic createTopic(String name, int capacity) {
+            if (topics.containsKey(name)) throw new IllegalArgumentException("Duplicate topic.");
+            Topic topic = new Topic(name, capacity);
+            topics.put(topic.topicName, topic);
+            return topic;
+        }
+
+        public void publish(String name, Message message) {
+            Topic topic = topics.get(name);
+            if (topic == null) throw new IllegalArgumentException("Unknown topic: " + name);
+            topic.publish(message);
+        }
+
+        @Override public void close() { topics.values().forEach(Topic::close); }
     }
 }
 ```
@@ -2547,15 +3639,23 @@ public class PubSubBrokerDemo {
 #### Output
 
 ```text
-subscriber-1 received: Order ORD-1 created
+orders/orders-b: Order created
+orders/orders-a: Order created
+payments/payments-a: Payment received
+orders-a offset: 1
+orders-b offset: 1
+payments-a offset: 1
+Backpressure: A consumer inbox is full.
 ```
+
+The first three delivery lines can appear in a different order because consumer groups run independently.
 
 #### What the Pub-Sub Broker methods do
 
-- `PubSubBrokerDemo.main(args)` builds a topic with one consumer group and one subscriber, publishes a message, and shuts down and waits for the dispatcher pool.
-- `Message` records the message ID, payload, and timestamp. `Subscriber.getId()` identifies the subscriber; `onMessage(message)` handles delivery. The demo implements both in an anonymous subscriber that prints the payload.
-- `ConsumerGroup` keeps a group ID, a copy-on-write subscriber list, and its own atomic offset. `addSubscriber(subscriber)` adds a recipient; `getSubscribers()`, `getOffset()`, and `getGroupId()` expose dispatch state.
-- `Topic.registerConsumerGroup(group)` indexes a group by ID. `publish(message)` appends to the copy-on-write message log and submits dispatch work for each group without waiting for delivery. `dispatchToGroup(group)` uses compare-and-set to claim the next offset, then uses that offset to select a subscriber in round-robin order. This prevents two workers from claiming the same offset for a group, but does not guarantee callback completion order when several messages are in flight. An offset is advanced even if there are no subscribers.
+- `PubSubBrokerDemo.main(args)` routes two topics, broadcasts one to two groups, prints their offsets, and uses `showBackpressure()` to fill an inbox with a deliberately blocked subscriber.
+- `Message` stores ID, payload, and timestamp. `Subscriber.getId()` identifies a recipient and `onMessage()` is its handler; the demo uses anonymous implementations.
+- `ConsumerGroup.addSubscriber()` registers recipients; its getters expose the subscriber list, group ID, and atomic offset. Each group has a bounded inbox and an independent worker.
+- `Broker.createTopic()` registers a topic by name; `publish()` routes by name. `Topic.registerConsumerGroup()` starts a worker once per group. `Topic.publish()` rejects if any target queue is full before enqueueing to all groups. `dispatchToGroup()` advances the group's offset, selects a subscriber in round-robin order, and invokes the callback. `close()` drains and stops workers.
 
 ---
 
@@ -2575,21 +3675,50 @@ Design a flexible, high-performance logging framework (like Logback or Log4j2):
 
 ```java
 import java.time.Instant;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.*;
+import java.nio.file.*;
+import com.sun.net.httpserver.HttpServer;
 import java.util.*;
 import java.util.concurrent.*;
 
 public class LoggerFrameworkDemo {
 
-    public static void main(String[] args) throws InterruptedException {
-        AsyncLoggerEngine logger = new AsyncLoggerEngine(LogLevel.INFO);
+    public static void main(String[] args) throws IOException, InterruptedException {
+        Path file = Files.createTempFile("case-study-log-", ".txt");
+        List<String> received = new CopyOnWriteArrayList<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/logs", exchange -> {
+            try (exchange) {
+                byte[] body = exchange.getRequestBody().readAllBytes();
+                received.add(new String(body, java.nio.charset.StandardCharsets.UTF_8));
+                exchange.sendResponseHeaders(204, -1);
+            }
+        });
+        server.start();
         try {
-            logger.addSink(new ConsoleSink());
-            logger.log(LogLevel.DEBUG, "This message is below the INFO threshold.");
-            logger.log(LogLevel.INFO, "Order processing started.");
-            logger.log(LogLevel.ERROR, "Sample payment failure.");
+            AsyncLoggerEngine logger = new AsyncLoggerEngine(LogLevel.INFO);
+            try {
+                logger.addFilter(message -> !message.message().startsWith("Suppressed"));
+                logger.addSink(new ConsoleSink());
+                logger.addSink(new FileSink(file));
+                logger.addSink(new RemoteSink(URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/logs")));
+                logger.log(LogLevel.DEBUG, "This message is below the INFO threshold.");
+                logger.log(LogLevel.WARN, "Suppressed by the second filter.");
+                logger.log(LogLevel.INFO, "Order processing started.");
+                logger.log(LogLevel.ERROR, "Sample payment failure.");
+            } finally {
+                logger.shutdown();
+                logger.workerThread.join();
+            }
+            System.out.println("File events: " + Files.readAllLines(file).size());
+            System.out.println("HTTP events: " + received.size());
         } finally {
-            logger.shutdown();
-            logger.workerThread.join();
+            server.stop(0);
+            Files.deleteIfExists(file);
         }
     }
 
@@ -2615,15 +3744,50 @@ public class LoggerFrameworkDemo {
         @Override public void write(LogMessage msg) { System.out.println(msg); }
     }
 
+    public record FileSink(Path file) implements LogSink {
+        @Override public void write(LogMessage message) {
+            try {
+                Files.writeString(file, message + System.lineSeparator(), StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+    }
+
+    public static class RemoteSink implements LogSink {
+        private final URI endpoint;
+        private final HttpClient client = HttpClient.newHttpClient();
+
+        public RemoteSink(URI endpoint) { this.endpoint = endpoint; }
+
+        @Override public void write(LogMessage message) {
+            HttpRequest request = HttpRequest.newBuilder(endpoint).timeout(java.time.Duration.ofSeconds(2))
+                .POST(HttpRequest.BodyPublishers.ofString(message.toString())).build();
+            try {
+                int status = client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
+                if (status / 100 != 2) throw new IllegalStateException("Log endpoint returned " + status);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }
+    }
+
+    public interface LogFilter {
+        boolean accepts(LogMessage message);
+    }
+
     public static class AsyncLoggerEngine {
-        private final LogLevel minLevel;
+        private final List<LogFilter> filters = new CopyOnWriteArrayList<>();
         private final List<LogSink> sinks = new CopyOnWriteArrayList<>();
         private final BlockingQueue<LogMessage> buffer = new ArrayBlockingQueue<>(10_000);
         private final Thread workerThread;
         private volatile boolean running = true;
 
         public AsyncLoggerEngine(LogLevel minLevel) {
-            this.minLevel = minLevel;
+            addFilter(message -> minLevel.isApplicable(message.level()));
             this.workerThread = new Thread(this::processLogs, "AsyncLoggerWorker");
             this.workerThread.setDaemon(true);
             this.workerThread.start();
@@ -2631,10 +3795,11 @@ public class LoggerFrameworkDemo {
 
         public void addSink(LogSink sink) { sinks.add(sink); }
 
-        public void log(LogLevel level, String message) {
-            if (!minLevel.isApplicable(level)) return;
+        public void addFilter(LogFilter filter) { filters.add(filter); }
 
+        public void log(LogLevel level, String message) {
             LogMessage msg = new LogMessage(level, message, Instant.now(), Thread.currentThread().getName());
+            for (LogFilter filter : filters) if (!filter.accepts(msg)) return;
             boolean accepted = buffer.offer(msg);
             if (!accepted) {
                 System.err.println("Logger queue full! Dropping log message: " + message);
@@ -2647,7 +3812,11 @@ public class LoggerFrameworkDemo {
                     LogMessage msg = buffer.poll(100, TimeUnit.MILLISECONDS);
                     if (msg != null) {
                         for (LogSink sink : sinks) {
-                            sink.write(msg);
+                            try {
+                                sink.write(msg);
+                            } catch (RuntimeException e) {
+                                System.err.println("Log sink failed: " + e.getMessage());
+                            }
                         }
                     }
                 } catch (InterruptedException e) {
@@ -2667,19 +3836,20 @@ public class LoggerFrameworkDemo {
 #### Output
 
 ```text
-[2026-12-14T19:42:45.119171379Z] [main] [INFO] - Order processing started.
-[2026-12-14T19:42:45.119312464Z] [main] [ERROR] - Sample payment failure.
+[2026-12-15T09:50:52.135763890Z] [main] [INFO] - Order processing started.
+[2026-12-15T09:50:52.135822830Z] [main] [ERROR] - Sample payment failure.
+File events: 2
+HTTP events: 2
 ```
 
 Log timestamps change between runs.
 
 #### What the Logger Framework methods do
 
-- `LoggerFrameworkDemo.main(args)` sets an INFO threshold, logs at three levels, then shuts down and joins the worker so accepted messages can flush.
-- `LogLevel.isApplicable(incoming)` checks whether an incoming level meets a threshold. The `LogMessage` record holds level, text, timestamp, and the producing thread's name; `toString()` formats those fields for display.
-- `LogSink.write(message)` defines where an event goes. `ConsoleSink` implements it by printing the formatted message to standard output.
-- `AsyncLoggerEngine` starts a daemon worker at construction. `addSink(sink)` registers a recipient in a copy-on-write list. `log(level, message)` filters below-threshold messages and offers accepted ones to a bounded queue without waiting for space; a full queue drops the event and prints a warning to standard error.
-- `processLogs()` polls the queue on the worker and writes each event to the configured sinks. `shutdown()` sets the volatile running flag to false, so the loop can drain queued work and exit. Shutdown does not itself wait; the demo calls `join()` separately.
+- `LoggerFrameworkDemo.main(args)` demonstrates threshold and custom filtering, then checks console, file, and HTTP delivery. The local HTTP receiver and temporary file are removed after the run.
+- `LogLevel.isApplicable()` checks a severity threshold. `LogMessage.toString()` formats level, text, timestamp, and producing thread.
+- `LogSink.write()` defines delivery. `ConsoleSink` prints; `FileSink` appends a line; `RemoteSink` posts a log record with an HTTP timeout. `LogFilter.accepts()` can independently reject a record.
+- `AsyncLoggerEngine.addFilter()` and `addSink()` configure the chain and outputs. `log()` applies filters before offering the event to the bounded queue. `processLogs()` drains events on the worker and isolates sink failures. `shutdown()` requests a drain; the demo joins the worker before checking delivery.
 
 ---
 
@@ -2703,6 +3873,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 public class DelayedJobSchedulerDemo {
 
@@ -2714,10 +3885,11 @@ public class DelayedJobSchedulerDemo {
                 Duration.ofMinutes(1));
             System.out.println("Reminder cancelled: " + reminder.cancel());
 
-            scheduler.schedule("confirmation", () -> {
+            System.out.println("Queue after cancellation: " + scheduler.delayQueue.size());
+            scheduler.scheduleAt("confirmation", () -> {
                 System.out.println("Confirmation sent");
                 completed.countDown();
-            }, Duration.ofMillis(100));
+            }, Instant.now().plusMillis(100));
 
             if (!completed.await(5, TimeUnit.SECONDS)) {
                 throw new IllegalStateException("Timed out waiting for confirmation.");
@@ -2732,29 +3904,40 @@ public class DelayedJobSchedulerDemo {
         private final Runnable task;
         private final Instant scheduledTime;
         private final AtomicBoolean cancelled = new AtomicBoolean(false);
+        private final Consumer<DelayedTask> remove;
+        private boolean submitted;
 
-        public DelayedTask(String taskId, Runnable task, Instant scheduledTime) {
+        public DelayedTask(String taskId, Runnable task, Instant scheduledTime, Consumer<DelayedTask> remove) {
             this.taskId = taskId;
             this.task = task;
             this.scheduledTime = scheduledTime;
+            this.remove = remove;
         }
 
-        public boolean cancel() { return cancelled.compareAndSet(false, true); }
+        public synchronized boolean cancel() {
+            if (submitted || !cancelled.compareAndSet(false, true)) return false;
+            remove.accept(this);
+            return true;
+        }
+
+        private synchronized void submit(ExecutorService pool) {
+            if (isCancelled()) return;
+            pool.submit(getTask());
+            submitted = true;
+        }
         public boolean isCancelled() { return cancelled.get(); }
         public Runnable getTask() { return task; }
         public String getTaskId() { return taskId; }
 
         @Override
         public long getDelay(TimeUnit unit) {
-            long remainingMillis = Duration.between(Instant.now(), scheduledTime).toMillis();
-            return unit.convert(remainingMillis, TimeUnit.MILLISECONDS);
+            return unit.convert(Duration.between(Instant.now(), scheduledTime));
         }
 
         @Override
         public int compareTo(Delayed other) {
-            if (this == other) return 0;
-            long diff = this.getDelay(TimeUnit.MILLISECONDS) - other.getDelay(TimeUnit.MILLISECONDS);
-            return Long.compare(diff, 0L);
+            if (other instanceof DelayedTask task) return scheduledTime.compareTo(task.scheduledTime);
+            return Long.compare(getDelay(TimeUnit.NANOSECONDS), other.getDelay(TimeUnit.NANOSECONDS));
         }
     }
 
@@ -2772,8 +3955,12 @@ public class DelayedJobSchedulerDemo {
         }
 
         public DelayedTask schedule(String taskId, Runnable task, Duration delay) {
-            Instant executionTime = Instant.now().plus(delay);
-            DelayedTask delayedTask = new DelayedTask(taskId, task, executionTime);
+            return scheduleAt(taskId, task, Instant.now().plus(delay));
+        }
+
+        public synchronized DelayedTask scheduleAt(String taskId, Runnable task, Instant executionTime) {
+            if (!running) throw new IllegalStateException("Scheduler closed.");
+            DelayedTask delayedTask = new DelayedTask(taskId, task, executionTime, delayQueue::remove);
             delayQueue.put(delayedTask);
             return delayedTask;
         }
@@ -2783,8 +3970,8 @@ public class DelayedJobSchedulerDemo {
                 try {
                     // DelayQueue.take() blocks until an item's delay has expired
                     DelayedTask readyTask = delayQueue.take();
-                    if (!readyTask.isCancelled()) {
-                        workerPool.submit(readyTask.getTask());
+                    synchronized (this) {
+                        if (running) readyTask.submit(workerPool);
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -2793,9 +3980,10 @@ public class DelayedJobSchedulerDemo {
             }
         }
 
-        public void shutdown() {
+        public synchronized void shutdown() {
             this.running = false;
             dispatcherThread.interrupt();
+            delayQueue.clear();
             workerPool.shutdown();
         }
     }
@@ -2806,17 +3994,46 @@ public class DelayedJobSchedulerDemo {
 
 ```text
 Reminder cancelled: true
+Queue after cancellation: 0
 Confirmation sent
 ```
 
 #### What the Delayed Job Scheduler methods do
 
-- `DelayedJobSchedulerDemo.main(args)` cancels a reminder, waits for a separate confirmation job via a latch, and shuts down the scheduler in `finally`.
-- `DelayedTask` wraps a task ID, a `Runnable`, a scheduled time, and an atomic cancellation flag. `cancel()` sets that flag once; `isCancelled()` reads it, and `getTask()` and `getTaskId()` expose the payload and ID. `getDelay(unit)` converts the remaining time into the requested unit; `compareTo(other)` orders tasks by remaining delay for the queue.
-- `DelayedJobScheduler` starts a daemon dispatcher and creates a fixed-size worker pool. `schedule(taskId, task, delay)` computes a run time, enqueues a delayed task, and returns it for cancellation.
-- `pollAndDispatch()` blocks on the delay queue until a task is due, then submits it unless it is marked cancelled. Cancellation does not remove a queued entry immediately or stop work already submitted. `shutdown()` clears the volatile running flag, interrupts the waiting dispatcher, and shuts down the worker pool; it does not wait for worker completion.
+- `DelayedJobSchedulerDemo.main(args)` cancels a relative reminder, verifies removal, and waits for a confirmation scheduled at an absolute timestamp.
+- `DelayedTask.getTaskId()` and `getTask()` expose the job. `getDelay()` converts time remaining, and `compareTo()` orders tasks by deadline. Synchronized `cancel()` removes an unsubmitted task; `submit()` serializes the cancellation-versus-dispatch decision. Already submitted work is not interrupted by cancellation.
+- `DelayedJobScheduler.schedule()` computes a deadline and delegates to `scheduleAt()`, which queues a task for an explicit `Instant`. `pollAndDispatch()` waits for deadlines and submits due jobs to a worker pool. `shutdown()` prevents new dispatch, clears pending work, and stops the dispatcher and worker pool.
 
 ---
+
+<a id="implementation-audit"></a>
+
+# Implementation audit
+
+The table records the gaps found in the review and what the demos now implement. Integrations identified as simulated run locally without external credentials or services.
+
+| Case study | Gap found | What was implemented |
+| --- | --- | --- |
+| 1.1 Parking Lot | Current vehicle was write-only; first-available strategy and singleton catalog were missing. | Added parked-vehicle lookup, first-available allocation, and a shared catalog. |
+| 1.2 BookMyShow | Seat types and statuses were unused; payment and background expiry were absent. | Added show inventory, tier quotes, seat status, simulated wallet checkout, and scheduled expiry. |
+| 1.3 Amazon Locker | Maintenance had no transition; return-to-depot processing and observers were missing. | Added maintenance controls, scheduled return to a depot queue, and deposit/return callbacks. |
+| 1.4 Car Rental | Model was unread; status transition checks, overlap checks, and roadside assistance were missing; the child-seat add-on was not exercised. | Added model lookup, validated pickup/return/maintenance transitions, a per-vehicle calendar, and both add-ons in checkout. |
+| 2.1 Vending Machine | Sold-out state and physical change inventory were missing. | Added `SoldOutState`, restocking, escrowed inserted coins, and bounded exact change. |
+| 2.2 Elevator | Door state was unread; dispatch lacked a pluggable load-based score. | Added a door accessor, passenger counts, and a load-aware dispatch strategy. |
+| 2.3 ATM | Authentication and account checks were absent; a failed withdrawal could consume notes. | Added demo accounts, PIN and balance checks, and an exact note plan before committing. |
+| 2.4 OMS | Inventory and SMS hooks were missing; terminal paths were not shown. | Added an inventory reservation listener, simulated SMS gateway, and refund/cancellation demonstrations. |
+| 3.1 Splitwise | `SplitType` was not wired into the ledger. | The prior revision implemented and exercised all three modes. Unchanged in this update; balance notifications are outside this demo. |
+| 3.2 Ride-Sharing | Highest-rated matching, offline state, surge computation, fare add-ons, and trip updates were absent. | Added rating/radius matching, offline toggles, demand-to-supply surge, fare decorators, lifecycle rules, and location/status callbacks. |
+| 3.3 Food Delivery | Availability, payment, and courier selection were stubs; rollback and customer observers were absent. | Added per-restaurant menus and stock, simulated account debits/refunds, nearest-courier selection, checkout rollback, and status observers. |
+| 3.4 Inventory and Cart | SKU and reservation expiry were unused, and pricing received a hard-coded subtotal. | Added cart lines, SKU lookup, background stock restoration, and guarded reservation commit. |
+| 4.1 Snake and Ladder | Multiple dice and the optional consecutive-sixes rule were missing. | Added a multi-die strategy and optional bonus rolls with forfeiture of the third six. |
+| 4.2 Chess | Coordinates and paths were unchecked; four pieces, check detection, and history/redo were absent. | Added all six movement rules, path validation, self-check rejection, and undo/redo history. |
+| 4.3 Tic-Tac-Toe | Occupied squares and turn order were not checked. | Added sparse occupancy tracking and alternating-turn validation. |
+| 5.1 LRU / LFU Cache | LFU, proactive expiry, and concurrent read paths were missing. | Added a separate LFU example, background LRU expiry, and a shared read lock for misses and already-MRU hits. |
+| 5.2 Rate Limiter | The demo did not exercise token refill or sliding-window recovery. | Added a wait and successful requests after both limiters recover. |
+| 5.3 Pub-Sub Broker | Topic name was unused, there was no topic registry, and dispatch had no bounded queue. | Added named topic routing, bounded per-group queues with backpressure, and independent worker delivery and offsets. |
+| 5.4 Logger | File and remote sinks and a composable filter chain were missing. | Added file append, HTTP POST delivery, and ordered filters; the demo uses a temporary file and a loopback HTTP server. |
+| 5.5 Delayed Scheduler | Absolute-time scheduling was absent, and cancelled jobs stayed queued. | Added `scheduleAt()` and immediate queue removal for cancellation before dispatch. |
 
 <a id="java-glossary"></a>
 
@@ -2832,13 +4049,18 @@ These are Java keywords, conventions, and standard-library APIs used in the exam
 - **`static`** makes a field or method belong to the class rather than to an instance. For example, `PricingEngine.calculateFare(...)` does not require a `PricingEngine` object. A `static` nested type, such as `OrderManagementDemo.Order`, does not require an instance of its enclosing type.
 - **`final`** prevents a variable or field from being assigned again. A `final List<OrderLifecycleListener>` field always refers to the same list, but listeners can still be added to that list. In contrast, the OMS item list is unmodifiable because it comes from `List.copyOf`, not because its field is `final`.
 - **Generics and the diamond operator** let the compiler check types such as `List<OrderLineItem>` and `ThreadSafeLruCache<String, String>`. In `List<OrderLifecycleListener> listeners = new CopyOnWriteArrayList<>();`, `<>` tells Java to infer the constructor's type arguments. The `*` in `import java.util.*;` is a package import wildcard, not a generic type argument; it imports accessible types from that package, not from subpackages.
-- **`var`** asks the compiler to infer a local variable's static type. In Splitwise, `var debtor = debtors.poll();` is inferred as `Map.Entry<String, Double>`; it is not dynamically typed.
+- **`var`** asks the compiler to infer a local variable's static type. In Splitwise, `var debtor = debtors.poll();` is inferred as `Map.Entry<String, Long>`; it is not dynamically typed.
 - **Arrow-form `switch` expressions** return a value and do not fall through to the next case. The rental example uses `case SEDAN -> 50.0;` to select the daily rate.
 - **Lambdas, method references, and anonymous implementations** provide behavior without a standalone named class. A lambda such as `s -> s.isAvailable()` supplies a one-method callback; a method reference such as `rolls::removeFirst` supplies an existing method that the game calls for each roll. Pub-Sub's `new Subscriber() { ... }` is an anonymous implementation that supplies both subscriber methods.
 - **`@Override` and `@FunctionalInterface`** ask the compiler to check intent. `@Override` checks that a method actually overrides a superclass or interface method. `@FunctionalInterface` checks that an interface has a single abstract method, so `OrderLifecycleListener` can still be implemented with a lambda even though the demo uses named classes.
 - **Checked exceptions and `try/finally`**: Java requires a checked exception such as `InterruptedException` to be caught or declared with `throws`. `IllegalStateException` is unchecked and has no such requirement. The scheduler demo uses `finally` to shut down the worker pool even if waiting for a job is interrupted.
+- **`AutoCloseable` and try-with-resources**: Java calls `close()` on resources declared in `try (...)`, including when an exception leaves the block. BookMyShow uses it to shut down its expiry worker.
+- **Pattern matching for `instanceof`** binds a typed variable after a successful type test. Chess uses `instanceof King king` to test and read a king without a separate cast.
 
 ### Collections and common APIs
+
+- **`BigDecimal` and `RoundingMode`** represent decimal values and make rounding rules explicit. Splitwise checks percentage totals as decimals and uses `RoundingMode.DOWN` before distributing fractional-cent remainders. `longValueExact()` rejects a fractional or out-of-range conversion rather than silently changing the value.
+- **`StringJoiner`** builds a string from parts with a delimiter between them. Splitwise uses it to print each participant's allocation separated by commas.
 
 - **`List.of`, `Map.of`, and `List.copyOf`** create unmodifiable collections. The demos use the first two for fixed example data, and OMS uses `List.copyOf(items)` so later changes to the caller's list do not change the order's items. It does not deep-copy the elements.
 - **Streams and comparators** process collections as a pipeline. For example, parking filters available spots, sorts them with `Comparator.comparingInt(ParkingSpot::getFloorNumber)`, and picks the first match. Calling `stream()` does not itself start worker threads.
@@ -2852,9 +4074,11 @@ These are Java keywords, conventions, and standard-library APIs used in the exam
 - **`AtomicBoolean`, `AtomicInteger`, and `AtomicLong`** support atomic operations on one value. `compareAndSet(expected, replacement)` updates the value only if it still equals the expected value. Parking uses it to claim an empty spot, inventory uses it to update stock, and Pub-Sub uses it to advance a consumer offset.
 - **`ConcurrentHashMap`** supports concurrent access to a map, as with the parking ticket index. Using it does not make a series of map calls atomic as a group; BookMyShow still synchronizes its batch seat reservation.
 - **`CopyOnWriteArrayList`** copies its backing array on mutation, so an iterator sees a stable snapshot. OMS uses it for a listener list that is read on each status update and changes less frequently.
-- **`ReentrantLock` and `ReentrantReadWriteLock`** are explicit locks. A thread can reacquire a reentrant lock it already holds; every acquisition still requires a matching release. The rate limiter uses `lock()` and `unlock()` in a `try/finally` pattern. A read/write lock has separate shared-read and exclusive-write modes; even the LRU cache's `get` needs the write lock because it changes the access order.
+- **`ReentrantLock` and `ReentrantReadWriteLock`** are explicit locks. A thread can reacquire a reentrant lock it already holds; every acquisition still requires a matching release. The rate limiter uses `lock()` and `unlock()` in a `try/finally` pattern. The LRU cache uses the shared read lock for misses and live, already-most-recent hits; changes to access order or removal require the exclusive write lock.
 - **`ConcurrentLinkedQueue`, `BlockingQueue`, and `DelayQueue`** serve different purposes. The rate limiter's `ConcurrentLinkedQueue` stores request timestamps without queue operations waiting for an item. The logger uses a bounded `ArrayBlockingQueue` and timed `poll` to wait briefly for log entries. The scheduler's `DelayQueue.take()` waits until a task's delay has elapsed.
 - **`Thread`, daemon threads, and interruption**: `start()` starts work on a separate thread, `join()` waits for it to finish, and `interrupt()` requests that the thread stop waiting or otherwise respond; it does not forcibly kill the thread. Daemon threads do not keep the JVM alive by themselves, so the logger demo joins its daemon worker to let it flush.
 - **`ExecutorService` and `Executors`** let the Pub-Sub broker and delayed scheduler submit jobs to worker pools. `shutdown()` rejects new work while letting submitted jobs finish; `awaitTermination` can wait for that to happen.
+- **`ScheduledExecutorService`** runs jobs once after a delay or periodically. Inventory uses `scheduleWithFixedDelay()` to wait between the end of one sweep and the start of the next.
+- **`CompletableFuture<T>`** holds a result that can be supplied later by another thread. In Inventory, the sweeper completes one with the first released quantity; the demo uses timed `get()` to wait for it.
 - **`CountDownLatch` and `TimeUnit`**: The scheduler demo waits on a latch with a count of one until the task calls `countDown()`. Its timed wait names the unit explicitly with `TimeUnit.SECONDS`.
 - **`ThreadLocalRandom` and `SecureRandom`** serve different purposes. Snake and Ladder uses `ThreadLocalRandom.current()` for game rolls. The locker example uses `SecureRandom`, which is designed for unpredictable values, to generate pickup codes.
