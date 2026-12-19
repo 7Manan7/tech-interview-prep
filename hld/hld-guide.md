@@ -11,11 +11,13 @@ A complete, production-grade handbook for cracking System Design interviews at t
    - [Consistency Models & Quorum Tunings](#12-consistency-models--quorum-tunings)
    - [Availability, SLAs & Fault Tolerance](#13-availability-slas--fault-tolerance)
    - [Back-of-the-Envelope Estimation Framework (with Worked Example)](#14-back-of-the-envelope-estimation-framework)
+   - [HLD Interview Framework & Scaling Decisions](#15-hld-interview-framework)
 2. [Networking, APIs & Edge Infrastructure](#2-networking-apis--edge-infrastructure)
    - [Transport Protocols (TCP, UDP, HTTP/1.1, HTTP/2, HTTP/3 QUIC)](#21-transport-protocols)
    - [API Paradigms (REST, gRPC Protobuf, GraphQL)](#22-api-paradigms)
    - [Real-Time Communication (Polling, SSE, WebSockets, WebRTC)](#23-real-time-communication)
    - [Edge Routing & Load Balancing (Anycast DNS, CDNs, L4 vs L7, API Gateways)](#24-edge-routing--load-balancing)
+   - [Security, Authentication & Authorization](#25-security-and-access-control)
 3. [Data Storage, Internals & Database Scaling](#3-data-storage-internals--database-scaling)
    - [SQL vs. NoSQL Selection Matrix](#31-sql-vs-nosql-selection-matrix)
    - [Storage Engine Internals (B+ Trees vs. LSM Trees & SSTables)](#32-storage-engine-internals)
@@ -39,11 +41,16 @@ A complete, production-grade handbook for cracking System Design interviews at t
    - [7.2 Real-Time & Stateful Systems (WhatsApp/Slack, Collaborative Docs, Live Leaderboard)](#72-real-time--stateful-systems)
    - [7.3 Location & High-Contention Booking (Uber Ride-Sharing & BookMyShow/Airbnb)](#73-location--high-contention-booking)
    - [7.4 Media & Content Delivery (YouTube/Netflix Streaming & TinyURL/Pastebin)](#74-media--content-delivery)
-   - [7.5 FinTech & Core Infrastructure (Payment Gateway, Web Crawler, Search Typeahead, Rate Limiter)](#75-fintech--core-infrastructure)
+   - [7.5 FinTech & Core Infrastructure (Payment Gateway, Web Crawler, Search Typeahead, Rate Limiter, Distributed Cache)](#75-fintech--core-infrastructure)
+     - [Distributed Cache](#distributed-cache)
 
 ---
 
+<a id="1-distributed-systems-fundamentals--trade-offs"></a>
+
 # 1. Distributed Systems Fundamentals & Trade-Offs
+
+<a id="11-cap-and-pacelc-theorems"></a>
 
 ### 1.1 CAP and PACELC Theorems
 
@@ -54,7 +61,7 @@ In an asynchronous network prone to node or link failures, a distributed data st
 - **Partition Tolerance:** The system continues operating despite dropped or delayed network packets between partitions.
 
 > [!IMPORTANT]
-> Because network partitions ($P$) are physically inevitable across distributed data centers, systems cannot choose $CA$. Systems must choose between **CP** (preserve consistency by rejecting requests on disconnected partitions) or **AP** (preserve availability by allowing reads/writes on both partitions, accepting divergent data).
+> During a network partition, an operation cannot guarantee both linearizable consistency and a successful response from every non-failing node. A quorum-based operation may reject requests on the minority side; an availability-first operation may serve stale state or accept updates that need reconciliation.
 
 ```mermaid
 flowchart TD
@@ -69,47 +76,56 @@ flowchart TD
 
 #### PACELC Theorem
 CAP only explains behavior **during a partition**. PACELC extends CAP to describe behavior **during normal operation**:
-- **If Partition ($P$):** Trade-off between **Availability ($A$)** and **Consistency ($C$)**.
-- **Else ($E$):** Trade-off between **Latency ($L$)** and **Consistency ($C$)**.
+- **If Partition (`P`):** Trade-off between **Availability (`A`)** and **Consistency (`C`)**.
+- **Else (`E`):** Trade-off between **Latency (`L`)** and **Consistency (`C`)**.
 
 | System Classification | Description | Typical Examples |
 |---|---|---|
 | **PC/EC** | Consistent on partition; Consistent on normal operation (sacrifices latency for multi-replica sync). | Google Spanner, HBase, Bigtable |
 | **PA/EL** | Available on partition; Prefers low latency on normal operation (asynchronous replication). | Apache Cassandra, Amazon DynamoDB, CouchDB |
-| **PA/EC** | Available on partition; Consistent on normal operation. | MongoDB (with majority write concern) |
-| **PC/EL** | Consistent on partition; Low latency on normal operation. | Megastore |
+| **PA/EC** | Available on partition; favors consistency when replicas can communicate. | A service that synchronously coordinates writes when healthy but queues local updates during partitions |
+| **PC/EL** | Rejects operations that cannot be made safe during a partition; optimizes latency on other paths. | A quorum-backed primary that rejects unsafe writes but serves configured low-latency replica reads when healthy |
+
+Classify the **operation and configuration**, not the product name alone. A database can reject a majority write on an isolated replica while still serving a stale local read. CAP availability is not an uptime percentage, and CAP consistency is not the “C” in ACID.
 
 ---
+
+<a id="12-consistency-models--quorum-tunings"></a>
 
 ### 1.2 Consistency Models & Quorum Tunings
 
 #### Spectrum of Consistency Models
-1. **Linearizability (Strict Consistency):** Global wall-clock order. Once a write completes, all subsequent reads across all nodes must return that value.
+1. **Linearizability:** Each operation appears to take effect at one instant between invocation and completion. A read started after a completed write returns that value or a later one. This differs from transaction isolation, which governs interactions between multi-operation transactions.
 2. **Sequential Consistency:** All operations take effect in some sequential order that is seen identically by all processes, preserving per-process program order.
 3. **Causal Consistency:** Operations that are causally related must be seen in the same order; concurrent independent operations can be observed in different orders.
-4. **Eventual Consistency:** In the absence of new updates, all replicas eventually converge to the same value. Weakest guarantee, highest availability and lowest latency.
+4. **Eventual Consistency:** In the absence of new updates, replicas eventually converge; this alone gives no bound on staleness.
+5. **Session Guarantees:** Read-your-writes lets a user see changes they just made; monotonic reads prevent their view from moving backward. Route the session to the primary or pass a minimum version and wait for a replica to catch up.
 
-#### Quorum Configuration ($R + W > N$)
+#### Quorum Configuration (`R + W > N`)
 In leaderless systems (e.g., Cassandra, Amazon Dynamo), consistency is tuned via Quorum parameters:
-- $N$ = Total number of replicas storing the partition.
-- $W$ = Number of replicas that must acknowledge a write before success.
-- $R$ = Number of replicas that must respond to a read request.
+- `N` = Total number of replicas storing the partition.
+- `W` = Number of replicas that must acknowledge a write before success.
+- `R` = Number of replicas that must respond to a read request.
 
 ```text
-Strong Consistency Condition (Overlap Guarantee):
+Read/Write Overlap Condition (Same Replica Set):
                  R + W > N
 
 Example (N = 3):
-- W = 2, R = 2: Strong Consistency (2 + 2 = 4 > 3). Overlap guaranteed.
+- W = 2, R = 2: Overlap guaranteed (2 + 2 = 4 > 3).
 - W = 3, R = 1: Fast reads, expensive slow writes (write fails if 1 node is down).
 - W = 1, R = 1: Ultra-fast reads & writes, Eventual Consistency (1 + 1 = 2 < 3).
 ```
 
+Overlap alone does **not** establish linearizability. The read and write sets must come from the same replicas, and the protocol must handle concurrent writes and partially completed writes. Sloppy quorums that accept writes on substitute replicas can break overlap.
+
 #### Read Repair & Hinted Handoff
-- **Read Repair:** During a quorum read ($R > 1$), if node versions differ, the coordinator returns the latest timestamp value to the client and asynchronously writes the updated value back to the stale replica.
+- **Read Repair:** When a read observes differing versions, the coordinator uses the store's conflict-resolution rule and may update stale replicas. Whether repair happens on the request path or asynchronously is implementation-specific.
 - **Hinted Handoff:** If a replica node is unreachable during a write, the coordinator stores a temporary "hint" locally and delivers the write once the target node recovers.
 
 ---
+
+<a id="13-availability-slas--fault-tolerance"></a>
 
 ### 1.3 Availability, SLAs & Fault Tolerance
 
@@ -124,57 +140,84 @@ Example (N = 3):
 #### High Availability Topologies
 - **Active-Passive (Failover):** Primary processes all traffic; Standby receives replication stream. On primary heartbeat failure, standby is promoted via automated virtual IP / DNS failover.
 - **Active-Active (Multi-Master):** Both instances accept reads and writes concurrently. Requires conflict resolution strategies (Last-Write-Wins, Vector Clocks, or CRDTs).
-- **Split-Brain Prevention:** When network partitions sever cluster nodes, both sides might believe the other is dead and promote themselves to leader. Prevented using an **odd number of nodes (e.g., 3, 5)** and requiring a **strict majority quorum** ($\lfloor N/2 \rfloor + 1$) to elect a leader or commit writes.
+- **Split-Brain Prevention:** A consensus protocol uses a strict majority (half the voters rounded down, plus one) for elections and commits so two disjoint groups cannot both make progress. Odd voter counts are efficient, not a correctness requirement. Fence former leaders if they can write to an external system.
+- **SLI / SLO / SLA:** An SLI measures something users experience (e.g., successful requests divided by eligible requests); an SLO sets a target (99.9% over 30 days); an SLA defines contractual consequences. A 99.9% SLO allows 0.1% bad requests; use how quickly that budget is spent to guide paging and release decisions.
+- **Disaster Recovery:** RPO is the maximum tolerable data loss measured in time; RTO is the maximum tolerable recovery time. Replicas help with node loss but can copy bad writes or deletions. Test point-in-time restores and region failover, including whether the surviving region has enough capacity.
 
 ---
+
+<a id="14-back-of-the-envelope-estimation-framework"></a>
 
 ### 1.4 Back-of-the-Envelope Estimation Framework
 
 In an interview, execute capacity estimations in **under 3 minutes** using standard rounding:
 
 #### Quick Conversion Cheat Sheet
-- $1 \text{ day} \approx 86,400 \text{ s} \approx 10^5 \text{ seconds}$.
-- $1 \text{ Million requests/day} \approx \frac{10^6}{10^5} = 10 \text{ QPS}$.
-- $1 \text{ Billion requests/day} \approx \frac{10^9}{10^5} = 10,000 \text{ QPS}$.
+- One day is 86,400 seconds; round to 100,000 for quick estimates.
+- 1 million requests/day is about 10 QPS with that rounding.
+- 1 billion requests/day is about 10,000 QPS with that rounding.
 - **Storage units:**
-  - $1 \text{ KB} = 10^3 \text{ bytes}$
-  - $1 \text{ MB} = 10^6 \text{ bytes}$
-  - $1 \text{ GB} = 10^9 \text{ bytes}$
-  - $1 \text{ TB} = 10^{12} \text{ bytes}$
-  - $1 \text{ PB} = 10^{15} \text{ bytes}$
+  - `1 KB = 10^3 bytes`
+  - `1 MB = 10^6 bytes`
+  - `1 GB = 10^9 bytes`
+  - `1 TB = 10^12 bytes`
+  - `1 PB = 10^15 bytes`
 
 #### The 4-Step Formula
 1. **Traffic (QPS):**
-   $$\text{Daily Active Users (DAU)} \times \text{Average Requests per User} / 10^5 = \text{Average QPS}$$
-   $$\text{Peak QPS} = \text{Average QPS} \times \text{Traffic Burst Multiplier (typically 2 to 5)}$$
+   - `Average QPS ≈ DAU × average daily requests per user / 100,000`
+   - `Peak QPS = average QPS × traffic burst multiplier`. Use a stated assumption, then validate it against peak traffic.
 2. **Bandwidth:**
-   $$\text{Ingress Bandwidth} = \text{Write QPS} \times \text{Payload Size}$$
-   $$\text{Egress Bandwidth} = \text{Read QPS} \times \text{Response Size}$$
+   - `Ingress bandwidth = write QPS × payload size`
+   - `Egress bandwidth = read QPS × response size`
 3. **Storage (5 Years):**
-   $$\text{Daily Storage} = \text{Daily Writes} \times \text{Record Size}$$
-   $$\text{5-Year Storage} = \text{Daily Storage} \times 365 \times 5 \approx \text{Daily Storage} \times 2000$$
-4. **Memory / Cache RAM (80/20 Rule):**
-   $$\text{Daily Read Working Set} = \text{Daily Read Volume} \times 0.20$$
-   $$\text{RAM Needed} = \text{Daily Read Working Set} \times \text{Retention Window}$$
+   - `Daily storage = daily writes × record size`
+   - `5-year storage ≈ daily storage × 2,000`, before replication, indexes, and compression.
+4. **Memory / Cache RAM:**
+   - Estimate distinct hot objects in the retention window, not total bytes read. Multiply by average cached size, then account for key overhead, replicas, and headroom. Validate the hit rate against a traffic sample.
 
 #### 🎯 Worked Example: Photo Sharing Service (100M DAU)
 - **Assumptions:** 100M DAU, each user views 20 photos/day, uploads 1 photo/day (average photo size = 200 KB, metadata = 500 bytes).
 1. **Traffic:**
-   - Write QPS: $\frac{100\text{M} \times 1}{10^5} = 1,000 \text{ write QPS}$ (Peak = $2,000$).
-   - Read QPS: $\frac{100\text{M} \times 20}{10^5} = 20,000 \text{ read QPS}$ (Peak = $50,000$).
+   - Write QPS: `100M × 1 / 100,000 ≈ 1,000 write QPS` (Peak = `2,000`).
+   - Read QPS: `100M × 20 / 100,000 ≈ 20,000 read QPS` (Peak = `50,000`).
 2. **Bandwidth:**
-   - Ingress: $1,000 \times 200 \text{ KB} = 200 \text{ MB/s}$.
-   - Egress: $20,000 \times 200 \text{ KB} = 4 \text{ GB/s}$ ($32 \text{ Gbps}$ — requires multi-tier CDN caching).
+   - Ingress: `1,000 × 200 KB = 200 MB/s`.
+   - Egress: `20,000 × 200 KB = 4 GB/s` (32 Gbps before CDN offload).
 3. **Storage (5 Years):**
-   - Daily Photos: $100\text{M} \times 200 \text{ KB} = 20 \text{ TB/day}$.
-   - 5-Year Photos: $20 \text{ TB} \times 2000 = 40 \text{ PB}$ on S3.
-   - 5-Year Metadata: $100\text{M} \times 500 \text{ B} \times 2000 = 100 \text{ TB}$ on DB.
+   - Daily Photos: `100M × 200 KB = 20 TB/day`.
+   - 5-Year Photos: `20 TB × 2,000 = 40 PB` in object storage.
+   - 5-Year Metadata: `100M × 500 B × 2,000 = 100 TB` in the database.
 4. **Cache RAM:**
-   - 20% of daily read volume: $20\% \times (20,000 \text{ QPS} \times 10^5 \text{ s} \times 200 \text{ KB}) = 0.2 \times 400 \text{ TB} = 80 \text{ TB RAM}$ (distributed Redis cluster).
+   - With a measured 95% CDN byte hit rate, the origin serves about 200 MB/s of the 4 GB/s average egress, before overhead. If the metadata cache holds 10M distinct hot entries at 500 bytes each, budget 5 GB of raw values per copy plus key and runtime overhead. Cache the photo bytes at the CDN rather than in the metadata cache.
+   - **Concurrency:** 50,000 requests/s at 200 ms mean service time implies about 10,000 in-flight requests in steady state. Persistent connections need a separate estimate based on concurrent online users.
 
 ---
 
+<a id="15-hld-interview-framework"></a>
+
+### 1.5 HLD Interview Framework & Scaling Decisions
+
+1. **Scope the system:** Clarify actors, top two or three use cases, read/write ratio, and what is out of scope. State invariants and targets: “never confirm two buyers for one seat”; “95% of availability reads complete within 200 ms.”
+2. **Estimate what changes the design:** Size peak QPS, storage and retention, bandwidth, or concurrent sockets. State assumptions and identify which limit will be reached first.
+3. **Define the API and data:** Sketch two or three endpoints, key access patterns, ownership of authoritative state, and where you need ordering or idempotency.
+4. **Draw the simplest viable architecture:** Start with a service and database when they suffice. Trace a read and a write end to end before adding queues, cache, shards, or regions.
+5. **Deep-dive on the bottleneck:** Walk through a timeout after commit, a dependency outage, and a hot key. Specify what users see and how operators detect and recover from the failure.
+
+| Scaling lever | Use when | What to watch |
+|---|---|---|
+| **Vertical scaling** | A node needs more CPU, memory, or I/O and still has upgrade headroom | Cost, node limits, downtime during changes |
+| **Horizontal application scaling** | Requests can run independently across replicas | Move sessions out of individual instances when possible; autoscale on demand or queue age and leave headroom for startup time |
+| **Read replicas / cache** | Reads dominate and can tolerate some staleness | Replica lag, cache misses under failover, session guarantees |
+| **Partitioning / asynchronous work** | A single writer is saturated or heavy work need not block the response | Hot partitions, cross-shard operations, queue delay, and a status API for asynchronous work |
+
+---
+
+<a id="2-networking-apis--edge-infrastructure"></a>
+
 # 2. Networking, APIs & Edge Infrastructure
+
+<a id="21-transport-protocols"></a>
 
 ### 2.1 Transport Protocols
 
@@ -183,7 +226,7 @@ flowchart LR
     subgraph Protocol Hierarchy
         L4[Layer 4 Transport] --> TCP[TCP: Connection-Oriented, Reliable, ACKs, Head-of-Line Blocking]
         L4 --> UDP[UDP: Connectionless, Fast, Low-Overhead, Packet Loss Tolerant]
-        TCP --> H1[HTTP/1.1: 1 Request per TCP Connection]
+        TCP --> H1[HTTP/1.1: Persistent TCP Connections]
         TCP --> H2[HTTP/2: Binary Framing, Streams Multiplexed over 1 TCP]
         UDP --> QUIC[QUIC: Transport over UDP, Independent Streams, 0-RTT Handshake]
         QUIC --> H3[HTTP/3: Multiplexing without TCP Head-of-Line Blocking]
@@ -192,9 +235,11 @@ flowchart LR
 
 - **HTTP/1.1:** Persistent TCP connections with pipelining, but suffers from Head-of-Line (HoL) blocking at the HTTP request level.
 - **HTTP/2:** Single TCP connection multiplexes multiple streams simultaneously using binary framing. However, if one packet drops at the TCP level, **all streams stall** (TCP-level HoL blocking).
-- **HTTP/3 (QUIC):** Replaces TCP with UDP + QUIC. Streams are independent: if packet $X$ drops, only stream $X$ waits for retransmission; all other streams continue uninterrupted. Enables 0-RTT connection resumption.
+- **HTTP/3 (QUIC):** Replaces TCP with QUIC over UDP. Loss delays streams whose data was in the lost packet rather than blocking unrelated streams at the transport layer. Congestion control still affects the connection. Use replay-safe operations for 0-RTT requests.
 
 ---
+
+<a id="22-api-paradigms"></a>
 
 ### 2.2 API Paradigms
 
@@ -206,7 +251,13 @@ flowchart LR
 | **Typing** | Optional OpenAPI / Swagger | Strict Contract (`.proto` schema) | Strict Schema (SDL) |
 | **Best Used For** | Public client-facing APIs, Web CRUD | Internal microservice-to-microservice RPC | Complex mobile frontends querying nested graphs |
 
+- **Pagination:** On large or frequently changing lists, use an opaque cursor based on a stable sort key and unique tie-breaker (e.g., creation time and ID). Offset pagination is simple for small lists but may skip or repeat items when rows change.
+- **Retry contract:** For operations such as creating a payment, scope the idempotency key to the caller and operation; store the request fingerprint and result atomically with the operation or its durable intent. Reuse with a different payload should fail. Define key retention and what to return while the first attempt is still running.
+- **Evolution and cost:** Prefer additive changes; do not reuse Protobuf field numbers. Bound GraphQL query depth or cost and batch resolver lookups to avoid one database query per item.
+
 ---
+
+<a id="23-real-time-communication"></a>
 
 ### 2.3 Real-Time Communication
 
@@ -215,7 +266,7 @@ flowchart TD
     subgraph Real-Time Protocols
         SP[Short Polling: Repeated HTTP requests at interval. High latency, wasted bandwidth.]
         LP[Long Polling: Client opens request; server holds open until event occurs or timeout.]
-        SSE[Server-Sent Events: Monodirectional HTTP/2 text stream from server to client.]
+        SSE[Server-Sent Events: One-way HTTP text stream from server to client.]
         WS[WebSockets: Full-duplex bidirectional TCP socket; low header overhead.]
         RTC[WebRTC: Peer-to-peer audio, video, and datachannel streaming via UDP/SRTP.]
     end
@@ -224,15 +275,18 @@ flowchart TD
 - **Use SSE:** Stock tickers, live sports scores, flight arrival boards (one-way server-to-client updates).
 - **Use WebSockets:** Chat messaging, multiplayer games, collaborative editing (two-way low-latency messaging).
 - **Use WebRTC:** 1-on-1 video calls, voice chat, peer-to-peer file sharing.
+- **Connection lifecycle:** SSE and WebSockets need reconnect, heartbeat, idle-timeout, and slow-consumer policies. Use a last-seen event ID or sequence number to replay missed events; send a fresh snapshot if the replay window has expired.
 
 ---
+
+<a id="24-edge-routing--load-balancing"></a>
 
 ### 2.4 Edge Routing & Load Balancing
 
 #### Layer 4 vs. Layer 7 Load Balancer
 - **L4 Load Balancer (Transport Level - IP & Port):**
   - Examines TCP/UDP headers without decrypting or parsing payloads.
-  - Extremely fast ($>1\text{M}$ connections/sec); examples: AWS NLB, Linux Virtual Server (IPVS), HAProxy in TCP mode.
+  - Lower per-request inspection overhead than L7; benchmark connection churn and TLS handling for the actual workload. Examples: AWS NLB, Linux Virtual Server (IPVS), HAProxy in TCP mode.
 - **L7 Load Balancer (Application Level - HTTP/HTTPS):**
   - Terminates TLS, inspects HTTP paths, headers, cookies, and tokens.
   - Can route `/api/v1/checkout` to Service A and `/api/v1/feed` to Service B. Examples: Envoy, Nginx, AWS ALB.
@@ -253,9 +307,27 @@ Client ──> Anycast DNS ──> Cloudflare Edge / CDN (Static Assets & WAF)
      [User Service]   [Order Service]   [Payment Service]
 ```
 
+- **Routing policy:** Round robin works for similar backends and requests. Least connections can help when connection duration varies; consistent hashing can improve locality but concentrate hot tenants. Readiness checks and connection draining keep traffic off unready or retiring instances. DNS steering is coarse because resolvers cache answers.
+- **CDN policy:** Give immutable, versioned assets long TTLs. Use explicit cache keys and shorter TTLs or purge for mutable content. Keep personalized or authenticated responses out of shared caches unless the cache policy correctly isolates viewers. An origin shield can reduce duplicate cache misses across edge locations.
+
 ---
 
+<a id="25-security-and-access-control"></a>
+
+### 2.5 Security, Authentication & Authorization
+
+- **Authentication (Who are you?):** Use OpenID Connect for user sign-in and short-lived OAuth access tokens for delegated API access. Validate token signature, issuer, audience, and expiry. Use workload identity or mutual TLS between services; do not forward end-user credentials to every downstream service by default.
+- **Authorization (What may you do?):** Apply least privilege and deny by default. RBAC assigns rights by role; attribute-based policies can enforce ownership or tenant boundaries. For `GET /orders/{id}`, validate the caller’s right to that specific order, not just their right to call the endpoint. Enforce this where the data is accessed, even behind a gateway.
+- **Data protection:** Encrypt in transit and at rest, manage and rotate keys separately from application code, and define retention and deletion for sensitive fields. Redact secrets and personal data from logs and traces. Keep an access audit trail for sensitive actions.
+- **Abuse and failure:** Limit request and payload sizes, apply per-tenant quotas, and audit denied requests. Fail closed for sensitive writes if policy cannot be verified; define explicitly whether public reads can continue.
+
+---
+
+<a id="3-data-storage-internals--database-scaling"></a>
+
 # 3. Data Storage, Internals & Database Scaling
+
+<a id="31-sql-vs-nosql-selection-matrix"></a>
 
 ### 3.1 SQL vs. NoSQL Selection Matrix
 
@@ -269,40 +341,52 @@ graph TD
     DataReq -->|Graph Traversal, Relationships, Social Networks| Graph[Graph DB: Neo4j, Amazon Neptune]
 ```
 
+- **Start with access patterns and invariants:** If checkout needs uniqueness, multi-row transactions, and flexible joins, start with a relational database. If nearly all access is by a known partition key at high volume, a key-value or wide-column model can scale well, but changing queries may require denormalized projections and backfills.
+- **Secondary indexes:** Design them for queries you actually serve. An index on `(tenant_id, created_at, id)` supports a per-tenant ordered history and cursor pagination. Each additional index uses space and adds work to writes. Check query plans and measure selectivity before and after adding one.
+- **Isolation:** Read committed prevents dirty reads but can observe changes across statements. Serializable protects invariants expressed across concurrent transactions, but applications must retry serialization failures. For a single-row invariant, a conditional write such as “decrement only if stock is positive” may be simpler.
+
 ---
+
+<a id="32-storage-engine-internals"></a>
 
 ### 3.2 Storage Engine Internals
 
 #### B+ Tree (Read-Optimized Engines - PostgreSQL, MySQL InnoDB)
-- **Structure:** Balanced $M$-way search tree stored on disk in fixed-size blocks (pages, e.g., 16 KB).
-- **Properties:** All leaf nodes are linked sequentially at the same bottom depth. Excellent $O(\log_M N)$ random lookups and efficient sequential range scans.
+- **Structure:** Balanced `M`-way search tree stored on disk in fixed-size blocks (pages, e.g., 16 KB).
+- **Properties:** Leaf nodes are at the same depth and linked for ordered scans. Point lookups visit a logarithmic number of pages; high fan-out keeps the tree shallow.
 - **Write Cost:** Updating a row requires finding its leaf page and performing an in-place write. May trigger disk page splits, making random writes heavy on disk I/O.
 
 #### LSM Tree (Log-Structured Merge Tree - Write-Optimized Engines: Cassandra, RocksDB)
 - **Structure:**
   1. **MemTable:** In-memory sorted write buffer (backed by a Red-Black tree or SkipList). All `INSERT` and `UPDATE` operations write here, along with an append-only Write-Ahead Log (WAL) on disk for durability.
   2. **SSTables (Sorted String Tables):** When MemTable fills, it is flushed to disk as an immutable SSTable file sorted by key.
-  3. **Bloom Filters:** In-memory probabilistic bit array checked prior to reading SSTables. Instantly rules out keys that do not exist, preventing useless disk seeks.
-  4. **Compaction:** Background threads merge and deduplicate multiple SSTables, purging tombstones (deleted rows).
+  3. **Bloom Filters:** A negative result rules out a key in the indexed set; a positive result may be false and needs a lookup. Size the filter for the expected key count and target false-positive rate. For a changing dataset, keep the filter current before treating a negative as authoritative.
+  4. **Compaction:** Background threads merge SSTables and discard obsolete values. Drop a tombstone only when doing so cannot expose an older value again.
 - **Trade-off:** High write throughput without random disk I/O, at the cost of read amplification (must check MemTable + multiple SSTables) and write amplification during compaction.
 
 ---
+
+<a id="33-replication--sharding-strategies"></a>
 
 ### 3.3 Replication & Sharding Strategies
 
 #### Replication Models
 1. **Single-Leader (Primary-Replica):** All writes go to Leader; Leader replicates to Read Replicas. Stale read risk if replication lag occurs.
 2. **Multi-Leader (Active-Active):** Multiple regions accept writes. Requires conflict resolution (CRDTs or Last-Write-Wins).
-3. **Leaderless (Dynamo-Style):** Quorum reads and writes ($R + W > N$).
+3. **Leaderless (Dynamo-Style):** Any replica may coordinate reads and writes. The read and write acknowledgement counts are configurable; choose overlapping sets when the protocol requires overlap.
 
 #### Sharding Techniques & Hot Key Mitigation
 - **Range-Based Sharding:** Shard keys split by contiguous intervals. Easy range queries, but causes hot spots if data is sequentially incrementing.
-- **Hash-Based Sharding:** $\text{ShardID} = \text{hash}(\text{key}) \pmod N$. Distributes traffic uniformly, but breaks range scans.
-- **Hot Key Salt Mitigation:** When a celebrity user receives millions of concurrent writes/reads, append random salt to the key:
+- **Hash-Based Sharding:** `ShardID = hash(key) mod N`. Distributes traffic uniformly, but breaks range scans.
+- **Hot Key Salt Mitigation:** For append-only events or mergeable counters, append a bucket to the key:
   `salted_key = userId + "_" + random(1, 20)`
-  Writes distribute evenly across 20 shards. Reads query all 20 partitions and aggregate the results.
+  Writes spread across 20 logical buckets; readers query the buckets and aggregate. Use a stable event-to-bucket hash when retries must route to the same place. Salting is not a fix for a single record with a strict atomic invariant; consider serializing those writes or replicating/caching hot reads instead.
+- **Replication vs. partitioning:** Replicas copy the same data for read scale and fault tolerance. Partitions split data and load. Synchronous cross-zone writes trade latency for a smaller failover loss window; asynchronous replicas may lag or lose acknowledged writes on promotion.
+- **Resharding:** Backfill into the new partitions, stream changes until caught up, verify counts and versions, then switch a versioned routing map. Fence stale writers at cutover and define a rollback plan. Prefer a key that keeps frequent joins or transactions within one shard.
 
 ---
+
+<a id="34-specialized-indexing"></a>
 
 ### 3.4 Specialized Indexing
 
@@ -310,12 +394,18 @@ graph TD
 |---|---|---|---|
 | **Inverted Index** | Elasticsearch, Solr | Maps terms to a posting list of Document IDs | Full-text search, autocomplete, log analytics |
 | **Geospatial (Geohash / H3 / QuadTree)** | Redis GEO, Google S2, PostGIS | Discretizes 2D coordinates into hierarchical spatial buckets | Uber driver lookup, nearby restaurant search |
-| **Vector Index (HNSW / IVF)** | Milvus, Pinecone, pgvector | Hierarchical Navigable Small World graphs over high-dimensional embeddings | Semantic AI search, recommendation engines |
+| **Vector Index (HNSW / IVF)** | Milvus, Pinecone, pgvector | Graph traversal (HNSW) or clustered candidate lists (IVF) | Semantic search, recommendation engines |
 | **Blob / Object Store** | AWS S3, Google Cloud Storage | Flat key-value namespace optimized for large binary immutable files | Video files, images, database backups |
+
+- **Geospatial query:** Geohash/H3/S2 buckets narrow the candidate set; a quadtree subdivides space into four children per level. Search neighboring cells so candidates across boundaries are not missed, then apply the exact radius or travel-time filter. Dense areas may require smaller cells or subpartitions.
 
 ---
 
+<a id="4-caching-consistent-hashing--performance"></a>
+
 # 4. Caching, Consistent Hashing & Performance
+
+<a id="41-caching-patterns"></a>
 
 ### 4.1 Caching Patterns
 
@@ -338,11 +428,15 @@ flowchart TD
     end
 ```
 
-- **Cache-Aside:** Application manages cache directly. High resilience (if cache fails, DB serves traffic), but data can become stale until TTL expires.
-- **Read-Through / Write-Through:** Cache sits directly in data path; application delegates persistence to the cache layer. Guarantees consistency, but higher write latency.
+- **Cache-Aside:** Application loads and fills the cache on misses. The database can serve during a cache outage only if protected by concurrency limits, load shedding, or a stale fallback.
+- **Read-Through / Write-Through:** A read-through cache loads on misses; a write-through cache synchronously updates the backing store on writes. Neither prevents stale copies by itself: consider failures between writes and other processes that bypass the cache.
 - **Write-Behind (Write-Back):** Application writes to cache; cache batches writes and updates database asynchronously. High write throughput, but risks data loss if cache crashes before flushing.
 
+- **Invalidation:** Commit the database update before deleting the cached key. A concurrent reader can still refill an old snapshot after the delete; use versioned values or keys if stale refill matters. Publish invalidations durably via an outbox when multiple caches need to observe the change, and use a TTL as a backstop. Read authoritative state for decisions such as creating a seat booking.
+
 ---
+
+<a id="42-cache-failure-mitigation"></a>
 
 ### 4.2 Cache Failure Mitigation
 
@@ -364,14 +458,21 @@ flowchart TD
 
 ---
 
+<a id="43-eviction-policies--consistent-hashing"></a>
+
 ### 4.3 Eviction Policies & Consistent Hashing
 
-#### Consistent Hashing with Virtual Nodes
-Standard modulo hashing ($\text{node} = \text{hash}(\text{key}) \pmod N$) forces remapping of nearly **all keys** when a node is added or removed.
+#### Eviction Policies
+- **LRU:** Evicts the least recently used item. Good for temporal locality; one large scan can displace a hot working set.
+- **LFU:** Favors items accessed frequently. Useful for stable hot keys; age counts so yesterday's popular data does not stay forever.
+- **TTL vs. eviction:** TTL expires data based on age; eviction reclaims space under pressure and may remove still-fresh entries. Measure hit rate, eviction rate, and the resulting load on storage.
 
-**Consistent Hashing:** Maps both cache nodes and data keys onto a circular ring ($0$ to $2^{32}-1$). A key is assigned to the first node encountered moving clockwise.
-- **Node Join / Leave:** Only $K/N$ keys need migration on average ($K$ = total keys, $N$ = number of nodes).
-- **Virtual Nodes:** To prevent uneven data distribution (data skew) and hot spots, each physical node is assigned **100–300 virtual tokens** scattered randomly across the ring.
+#### Consistent Hashing with Virtual Nodes
+Standard modulo hashing (`node = hash(key) mod N`) forces remapping of nearly **all keys** when a node is added or removed.
+
+**Consistent Hashing:** Maps both cache nodes and data keys onto a circular ring (`0` to `2^32-1`). A key is assigned to the first node encountered moving clockwise.
+- **Node Join / Leave:** With balanced, equal-weight nodes, adding one to N nodes remaps about 1/(N+1) of keys; removing one remaps about 1/N. This describes primary ownership, not replica rebuild traffic.
+- **Virtual Nodes:** Multiple tokens per physical node smooth ownership and can weight unequal capacities. They do not split one hot key; replicate or locally cache it. Route replicas to distinct physical nodes and, where applicable, distinct failure domains.
 
 ```text
           [Node A_v1] (Token: 0)
@@ -387,7 +488,11 @@ Standard modulo hashing ($\text{node} = \text{hash}(\text{key}) \pmod N$) forces
 
 ---
 
+<a id="5-asynchronous-messaging--event-streaming"></a>
+
 # 5. Asynchronous Messaging & Event Streaming
+
+<a id="51-message-queues-vs-append-only-log-streams"></a>
 
 ### 5.1 Message Queues vs. Append-Only Log Streams
 
@@ -410,11 +515,15 @@ flowchart TD
 
 ---
 
+<a id="52-delivery-semantics--consumer-idempotency"></a>
+
 ### 5.2 Delivery Semantics & Consumer Idempotency
 
 1. **At-Most-Once:** Message sent without retry. Lowest overhead, but messages may be lost.
-2. **At-Least-Once:** Message resent until consumer acknowledges. Prevents data loss, but network timeouts can result in **duplicate deliveries**.
-3. **Exactly-Once:** Requires end-to-end transactional coordination (Kafka 2-Phase Commit). High performance cost.
+2. **At-Least-Once:** An unacknowledged message can be redelivered, subject to retention and retry policy. A crash after completing the side effect but before acknowledging causes a duplicate.
+3. **Exactly-Once Processing:** Kafka can atomically commit output records and input offsets within Kafka. It does not make an arbitrary database update or external charge exactly once; use an idempotent sink, a transactional inbox, or a provider idempotency key.
+
+Streams generally order records **within a partition**, not across the topic. Partition by entity ID when its updates must stay ordered. Consumers in one group share partitions; adding workers beyond the partition count does not increase parallelism. Watch oldest-message age as well as lag, and validate that retention covers your replay window.
 
 #### Achieving Safe At-Least-Once via Idempotency
 Because true distributed systems rely on at-least-once delivery, consumers **must be designed to be idempotent**.
@@ -435,22 +544,33 @@ COMMIT;
 
 ---
 
+<a id="53-backpressure-dlqs--fault-handling"></a>
+
 ### 5.3 Backpressure, DLQs & Fault Handling
 
 - **Backpressure:** Downstream consumers communicate saturation to upstream producers by blocking queue writes or signaling rate limits, preventing out-of-memory crashes.
-- **Dead-Letter Queue (DLQ):** Messages that fail processing after $N$ retry attempts (e.g., malformed JSON payload / poison pills) are routed to a DLQ for inspection without blocking valid messages.
+- **Dead-Letter Queue (DLQ):** Messages that fail processing after `N` retry attempts (e.g., malformed JSON payload / poison pills) are routed to a DLQ for inspection without blocking valid messages.
 - **Exponential Backoff with Full Jitter:**
-  $$T_{\text{sleep}} = \text{random}(0, \min(T_{\text{max}}, T_{\text{base}} \times 2^{\text{attempt}}))$$
+  `delay = random(0, min(maxDelay, baseDelay × 2^attempt))`
   Adding random jitter prevents synchronized retry storms from hitting recovering backend systems.
 
 ---
 
+<a id="6-microservices-coordination-resilience--observability"></a>
+
 # 6. Microservices Coordination, Resilience & Observability
+
+<a id="61-distributed-transactions"></a>
 
 ### 6.1 Distributed Transactions
 
+#### Two-Phase Commit (2PC)
+- **Prepare:** A coordinator asks each participant to durably promise that it can commit. Prepared participants may hold locks.
+- **Decide:** If all vote yes, the coordinator durably records and sends commit; otherwise it sends abort. A prepared participant may have to wait for the outcome if the coordinator is unavailable.
+- **When to use:** Favor one local transaction when possible. Use 2PC when participants support it and atomic commit outweighs coordination latency and reduced availability. 2PC is not itself a consensus protocol; consensus can replicate the coordinator’s decision log.
+
 #### The Saga Pattern (Alternative to Blocking 2PC)
-A Saga is a sequence of local microservice transactions where each updates its database and publishes an event triggering the next step. If any step fails, **compensating transactions** undo previous changes in reverse order.
+A Saga is a sequence of local transactions. If a step fails, **compensating transactions** can counteract earlier effects; they are not a database rollback and may be visible or fail themselves. Persist progress, retry idempotently, and define a manual resolution path for irreversible effects.
 
 - **Choreography:** Services listen to events and decide next action autonomously. Simple, but hard to trace in complex workflows.
 - **Orchestration:** A central Saga Orchestrator service coordinates workflow state and explicitly dispatches execution and compensation commands.
@@ -484,13 +604,22 @@ sequenceDiagram
 Eliminates race conditions where a service writes to its database but crashes before publishing its event to Kafka:
 1. Write business state and outgoing event into the **same local database transaction** (using an `outbox` table).
 2. A Change Data Capture (CDC) tool like **Debezium** tails the database WAL and reliably streams outbox events to Kafka.
+3. Use stable event IDs because CDC or a polling relay can publish more than once. Monitor relay lag and keep consumers idempotent; include entity versions if consumers need to reject old updates.
 
 ---
 
+<a id="62-distributed-coordination--unique-ids"></a>
+
 ### 6.2 Distributed Coordination & Unique IDs
 
+#### Consensus & Leader Election (Raft / Paxos)
+- **Why:** Replicas agree on durable state despite crashes and partitions. Use consensus-backed stores for coordination metadata such as membership, leader ownership, or configuration; avoid building a protocol from heartbeats alone.
+- **Raft:** Candidates seek majority votes in a numbered term after randomized election timeouts. An elected leader replicates log entries; entries from its current term can be committed once stored on a majority, which also commits preceding entries. Raft's election rules keep committed entries in future leaders' logs.
+- **Paxos:** Basic Paxos reaches agreement on one value using proposals and intersecting quorums. Multi-Paxos uses a stable leader to agree on successive log entries. Raft exposes leader election and log replication as separate mechanisms for the same general replicated-log problem.
+- **Example:** With five voters, three can elect a leader and commit; a minority of two cannot safely commit. A leader's heartbeat alone does not prove it still has a quorum. Linearizable reads need a read protocol that verifies leadership and applied state (e.g., Raft ReadIndex).
+
 #### 64-bit K-Sorted ID Generator (Twitter Snowflake)
-Generates unique 64-bit integer IDs without centralized coordination:
+Generates 64-bit IDs without a network call per ID, provided worker IDs are assigned uniquely:
 
 ```text
  1 bit       41 bits                  10 bits            12 bits
@@ -500,19 +629,22 @@ Generates unique 64-bit integer IDs without centralized coordination:
 ```
 - Fits into standard 64-bit integer (`BIGINT`).
 - Naturally sortable by timestamp, ensuring indexed database lookups remain efficient.
+- Order is approximate across workers, not a causal sequence. Handle clock rollback and sequence exhaustion explicitly. Use random IDs when opacity matters; use a database sequence when coordination within one database is acceptable.
 
 #### Distributed Locks & Fencing Tokens
 Never rely solely on lock expiration TTLs: a garbage collection pause or network delay can cause a client's lock to expire while it is still writing.
-- **Fencing Token Solution:** The lock manager (e.g. ZooKeeper / etcd) increments a monotonically increasing counter with every lock grant. The storage engine validates that write requests carry a token strictly higher than the previously seen token.
+- **Fencing Token Solution:** The lock manager issues a higher token with each grant. The protected resource atomically records the highest token seen and rejects older ones. It can allow repeated operations with the current token and must enforce the check itself.
 
 ---
+
+<a id="63-resilience--rate-limiting"></a>
 
 ### 6.3 Resilience & Rate Limiting
 
 #### Circuit Breaker Pattern
 Monitors outbound service calls and transitions across three states:
 - **Closed:** Traffic flows normally. Failure counter increments on timeouts.
-- **Open:** Failure threshold reached (e.g., $>50\%$ errors). Immediately fails fast with fallback response without hitting downstream.
+- **Open:** Failure threshold reached (e.g., `>50%` errors). Immediately fails fast with fallback response without hitting downstream.
 - **Half-Open:** After timeout window, allows probe requests through. If successful, resets to Closed; if failure occurs, returns to Open.
 
 #### Rate Limiting Algorithms
@@ -520,37 +652,49 @@ Monitors outbound service calls and transitions across three states:
 2. **Leaky Bucket:** Constant processing rate; drops requests when buffer overflows.
 3. **Sliding Window Counter:** Hybrid algorithm tracking previous and current window counts to prevent boundary double-bursts.
 
+#### Timeouts, Bulkheads & Load Shedding
+- **Deadlines:** Pass a request deadline across services and set each attempt timeout from its remaining budget. Retry only transient, safe operations; cap attempts, add jitter, and retry at one layer to avoid multiplying work.
+- **Bulkheads:** Use separate bounded pools or queues for critical traffic and best-effort work so a slow dependency or tenant cannot exhaust every worker.
+- **Load shedding:** Reject early when queues or concurrency limits fill. Use HTTP `429` for quotas and `503` for overload; pass `Retry-After` when useful. Decide whether rate-limit storage failure should fail open (availability) or closed (protect a costly or sensitive dependency).
+
 ---
+
+<a id="64-observability"></a>
 
 ### 6.4 Observability
 
 - **Metrics (Prometheus):** Aggregated numerical data over time (counters, gauges, histograms) for system health, CPU, memory, and latency percentiles (P95, P99).
 - **Distributed Tracing (OpenTelemetry, Jaeger):** Tracks requests across microservice boundaries using unique `TraceId` and `SpanId` headers passed via W3C Trace Context.
 - **Centralized Logging (ELK / OpenSearch):** Structured JSON logs aggregated across containers with searchable tags and correlation IDs.
+- **What to page on:** Track request rate, errors, and duration by operation, plus saturation signals such as queue age and connection pool usage. Page on sustained error-budget burn; use component signals to diagnose it. Keep high-cardinality IDs out of metric labels and use traces or structured logs for per-request details.
 
 ---
+
+<a id="7-must-practice-hld-system-archetypes"></a>
 
 # 7. Must-Practice HLD System Archetypes
 
 ---
+
+<a id="71-social-feeds--notifications"></a>
 
 ### 7.1 Social Feeds & Notifications
 
 #### 1. Twitter / Instagram News Feed
 - **Problem Statement:** Design a scalable timeline feed supporting post creation, follower relationships, and home timeline generation for 500M users.
 - **Architectural Bottleneck (Celebrity Problem):**
-  - **Fan-Out on Write (Push):** When User A posts, write Tweet ID to the Redis timeline lists of all followers. Fast reads ( $O(1)$ ), but when a celebrity with 100M followers tweets, the system must perform 100M Redis writes (fan-out storm).
-  - **Fan-Out on Read (Pull):** When User A opens their feed, fetch recent tweets from everyone they follow and merge-sort. Slow reads ($O(N)$ network calls).
+  - **Fan-Out on Write (Push):** Write the post ID into each follower's materialized timeline. Reading a page no longer needs to query every author, but a post to 100M followers can cause 100M timeline updates.
+  - **Fan-Out on Read (Pull):** Fetch recent posts from followed authors and merge them when the reader opens the feed. Work grows with the number of authors and candidates; batch fetches to avoid a separate network call for every author.
 - **Solution (Hybrid Architecture):**
-  - **Regular Users ($<50,000$ followers):** Fan-out on write (push to followers' Redis timelines).
-  - **Celebrity Users ($>50,000$ followers):** Fan-out on read (do not push). When a user requests their feed, fetch the celebrity's tweets and merge them into the cached timeline in memory.
+  - **Regular Users:** Fan-out on write to active followers' timelines. Deduplicate by post ID when retrying a fan-out batch.
+  - **High-Fan-Out Users:** Pull their posts when a reader opens the feed and merge with the cached timeline. Choose the push/pull threshold based on follower activity and fan-out cost, not a universal follower count. Recheck visibility and deletions at read time.
 - **Architecture Diagram:**
 ```mermaid
 flowchart TD
     User([User App]) -->|Post Tweet| API[API Gateway]
     API --> TweetSvc[Tweet Service]
-    TweetSvc --> DB[(PostgreSQL)]
-    TweetSvc --> Kafka[Kafka Event Bus]
+    TweetSvc -->|Post and outbox in one transaction| DB[(PostgreSQL)]
+    DB -->|CDC publishes outbox| Kafka[Kafka Event Bus]
     Kafka --> FanoutWorker[Fan-Out Workers]
     FanoutWorker -->|Normal User: Push| RedisCache[(Redis Timeline Cache)]
     User -->|Get Home Feed| FeedSvc[Feed Aggregator Service]
@@ -564,9 +708,11 @@ flowchart TD
 - **Key Solution Points:**
   - **Priority Queuing:** Route OTPs and security alerts to a High-Priority Kafka partition with dedicated workers; route marketing blasts to Low-Priority queues.
   - **User Preference & Rate Limiting:** Enforce user notification settings (Do Not Disturb windows, frequency caps).
-  - **Third-Party Provider Fallback:** Wrap external vendor SDKs with Circuit Breakers; fallback from Twilio to AWS SNS if delivery latency spikes.
+  - **Third-Party Provider Fallback:** Use isolated workers and circuit breakers for providers. After a timeout, delivery may already have happened; check provider status when possible before switching providers. Deduplicate internal sends by notification ID and channel, and record final status from provider callbacks.
 
 ---
+
+<a id="72-real-time--stateful-systems"></a>
 
 ### 7.2 Real-Time & Stateful Systems
 
@@ -574,7 +720,7 @@ flowchart TD
 - **Problem Statement:** Real-time 1-on-1 and group messaging with delivery receipts (Sent, Delivered, Read), presence indicators, and offline sync.
 - **Key Architectural Components:**
   - **WebSocket Gateway Pool:** Maintains persistent, bi-directional TCP connections with active mobile/desktop clients.
-  - **Session Registry (Redis):** Stores `UserId -> GatewayServerId` mapping to route incoming messages directly to the server holding the recipient's open socket.
+  - **Session Registry (Redis):** Maps a user and device to the gateway holding that socket. Treat expired or missing entries as offline; the message store is the source of truth for reconnect.
   - **Message Storage (Apache Cassandra):** Wide-column store partitioned by `chat_id`, clustered by `message_id` (Snowflake ID) for high write throughput and chronological range queries.
   - **Group Messaging:** Handled via Kafka partitioned by `groupId`; workers fan out messages to active member gateways.
 ```mermaid
@@ -595,8 +741,10 @@ sequenceDiagram
     WS_B->>Bob: Deliver via WebSocket
     Bob-->>WS_B: Send ACK (Delivered)
     WS_B->>WS_A: Forward ACK
-    WS_A-->>Alice: Update Tick (Double Blue Check)
+    WS_A-->>Alice: Update Delivery Receipt
 ```
+
+- **Retries and offline sync:** Deduplicate retried sends by sender and client message ID. ACK “sent” after durable storage, “delivered” after device receipt, and “read” after an explicit client action. On reconnect, page from the last stored cursor. Use an explicit per-chat sequence if strict chat order is required; Snowflake IDs across workers are only approximately ordered.
 
 #### 2. Collaborative Documents (Google Docs / Notion)
 - **Problem Statement:** Multiple concurrent users editing the same rich text document in real time without conflicting overwrites.
@@ -607,21 +755,24 @@ sequenceDiagram
 #### 3. Real-Time Leaderboard
 - **Problem Statement:** Real-time game ranking system tracking 10M players, handling 50,000 score updates/sec, displaying Top-100 and surrounding ranks.
 - **Solution (Redis Sorted Sets):**
-  - **Update Score:** `ZINCRBY leaderboard:global 50 "user_123"` ( $O(\log N)$ ).
-  - **Get Top-100:** `ZREVRANGE leaderboard:global 0 99 WITHSCORES` ( $O(\log N + K)$ ).
-  - **Get User Rank:** `ZREVRANK leaderboard:global "user_123"` ( $O(\log N)$ ).
+  - **Update Score:** `ZINCRBY leaderboard:global 50 "user_123"` ( `O(log N)` ).
+  - **Get Top-100:** `ZREVRANGE leaderboard:global 0 99 WITHSCORES` ( `O(log N + K)` ).
+  - **Get User Rank:** `ZREVRANK leaderboard:global "user_123"` ( `O(log N)` ).
   - **Partitioning for Scale:** Shard leaderboards by country or game mode; for global aggregation, maintain tiered buckets or read replicas.
 
 ---
 
+<a id="73-location--high-contention-booking"></a>
+
 ### 7.3 Location & High-Contention Booking
 
 #### 1. Uber / Lyft Ride-Sharing System
-- **Problem Statement:** Real-time driver location tracking, spatial matching within radius $R$, surge pricing, and ETA calculation.
+- **Problem Statement:** Real-time driver location tracking, spatial matching within radius `R`, surge pricing, and ETA calculation.
 - **Key Solutions:**
   - **Geospatial Indexing:** Divide the globe into hierarchical spatial tiles using **Google S2** (Hilbert curve) or **Uber H3** (hexagonal grid).
   - **Location Ingestion:** Drivers stream GPS coordinates every 4 seconds over WebSockets. Ingestion workers update the driver's current H3 cell in Redis GEO / in-memory spatial caches.
   - **Driver Dispatch:** Given rider location, convert coordinates to H3 Cell ID, query adjacent ring cells, filter available drivers, and dispatch offers using Dijkstra road network ETA.
+- **Failure path:** Drop stale GPS updates using sequence numbers or timestamps, and expire drivers who stop sending updates. A location match is only a candidate; accept the trip using an atomic conditional change from available to assigned so two riders cannot claim the same driver.
 ```mermaid
 flowchart TD
     Driver["Driver App"] -->|"GPS Ping (every 4s)"| WS["WebSocket Gateway"]
@@ -635,19 +786,21 @@ flowchart TD
 
 #### 2. BookMyShow / Flash Sale Booking
 - **Problem Statement:** Thousands of concurrent users attempting to book the exact same high-demand concert seats simultaneously. Prevent double-booking.
-- **Solution:**
-  - **Two-Phase Reservation with TTL:**
-    1. **Temporary Seat Lock:** Atomically acquire a lock on the seat in Redis with a 10-minute expiration:
-       `SET show:101:seat:A1 user_456 NX EX 600`
-    2. **Payment Processing:** If lock acquired, proceed to payment gateway.
-    3. **Final Booking:** Inside database transaction, update DB with Optimistic Concurrency Control (`version` column) or `SELECT ... FOR UPDATE` row lock:
-       ```sql
-       UPDATE show_seats SET status = 'BOOKED', version = version + 1
-       WHERE show_id = :showId AND seat_id = :seatId AND status = 'LOCKED' AND version = :version;
-       ```
-    4. **Timeout Handling:** If payment fails or TTL expires, Redis key naturally expires, freeing the seat for other users.
+- **Solution: Authoritative reservation with TTL**
+  1. **Hold seats:** In one database transaction, lock the selected seat rows in a stable order. If all are available or have expired holds, write a unique hold ID and expiry to each. Use Redis only for cached availability or admission control, not as the source of truth.
+  2. **Authorize payment:** Call the provider outside the seat transaction with an idempotency key. A timeout means the outcome is unknown; reconcile before attempting another authorization.
+  3. **Finalize the hold:** In a short transaction, validate the hold ID and expiry against authoritative database time and move the held seats to a payment-pending booking. Require all requested rows to update or roll back:
+     ```sql
+     UPDATE show_seats SET status = 'BOOKING_PENDING_PAYMENT'
+     WHERE show_id = :showId AND seat_id IN (:seatIds)
+       AND status = 'HELD' AND hold_id = :holdId
+       AND hold_expires_at > clock_timestamp();
+     ```
+  4. **Capture and recover:** Record a capture intent in the same transaction and process it idempotently. Confirm the booking only after capture succeeds. If the hold expired before finalizing, void the authorization. Release a pending booking only after a definitive capture failure; reconcile unknown outcomes before releasing seats.
 
 ---
+
+<a id="74-media--content-delivery"></a>
 
 ### 7.4 Media & Content Delivery
 
@@ -667,15 +820,19 @@ flowchart LR
     CDN -->|Adaptive Bitrate Stream| Viewer([Video Viewer App])
 ```
 
+- **Publish and recover:** Make transcode jobs idempotent by video, profile, and version. Publish a manifest only after its referenced segments are durable. Measure startup time and rebuffering; when an origin or CDN region degrades, prefer a lower rendition or another CDN if available.
+
 #### 2. TinyURL / Pastebin (High-Read Services)
-- **Problem Statement:** Shorten URLs and store long-form text pastes with configurable expiry. System is read-heavy ($100:1$ read-to-write ratio).
+- **Problem Statement:** Shorten URLs and store long-form text pastes with configurable expiry. System is read-heavy (`100:1` read-to-write ratio).
 - **Solution:**
   - **64-bit ID Generation:** Twitter Snowflake generates a unique 64-bit integer.
-  - **Base62 Encoding:** Convert 64-bit integer into Base62 (`[0-9a-zA-Z]`), producing a 7-character alias (e.g., $62^7 \approx 3.5 \text{ Trillion}$ unique URLs).
+  - **Base62 Encoding:** Seven characters represent about 3.52 trillion values; a positive 63-bit Snowflake ID may need up to 11 characters. For fixed-length aliases, allocate within that smaller space or generate random aliases and retry on a uniqueness conflict. Encoding an incrementing ID does not make a private URL unguessable.
   - **Caching:** Cache top 20% most accessed URLs in Redis; on lookup, return HTTP `302 Found` (preserves analytics tracking) or `301 Moved Permanently` (browser caches redirect).
-  - **Pastebin Storage:** Metadata in PostgreSQL/MongoDB; paste payload ($>1\text{MB}$) stored as immutable blob in S3 with presigned read URLs.
+  - **Pastebin Storage:** Metadata in PostgreSQL/MongoDB; paste payload (`>1 MB`) stored as immutable blob in S3 with presigned read URLs.
 
 ---
+
+<a id="75-fintech--core-infrastructure"></a>
 
 ### 7.5 FinTech & Core Infrastructure
 
@@ -683,8 +840,8 @@ flowchart LR
 - **Problem Statement:** Process monetary transfers between user accounts with strict ACID guarantees, zero money loss, and auditability.
 - **Key Solutions:**
   - **Double-Entry Bookkeeping:** Money is never created or destroyed. Every transaction consists of balanced debit and credit entries across ledger accounts:
-    $$\sum \text{Debits} - \sum \text{Credits} = 0$$
-  - **Idempotency Key:** Client sends unique `Idempotency-Key` header with every checkout request. Payment service checks idempotency table before initiating charge to prevent double-charging on network timeout retries.
+    `total debits = total credits (per transaction, per currency)`
+  - **Idempotency Key:** Claim the client key with a uniqueness constraint and persist the payment intent before calling the provider. Send a stable provider idempotency key on retries. If a timeout obscures the result, keep the state pending or unknown until a provider query, webhook, or settlement record resolves it.
   - **Reconciliation Engine:** Asynchronous nightly batch process compares internal ledger transactions against external bank settlement files to detect discrepancies.
 
 ```sql
@@ -705,11 +862,12 @@ CREATE TABLE ledger_entries (
   - **URL Frontier:** Dual-queue architecture:
     - **Priority Queues:** Rank URLs based on PageRank and update frequency.
     - **Politeness Queues:** Host-based queues enforcing delay between consecutive requests to the same domain (e.g., max 1 req/sec per host).
-  - **Deduplication:** In-memory **Bloom Filter** checks if a URL has already been visited; Document SimHash/MinHash detects near-duplicate page content.
+  - **Deduplication:** Normalize URLs and use a Bloom filter before a durable visited-set lookup. Verify positive hits if dropping uncrawled pages is unacceptable. Document SimHash/MinHash detects near-duplicate page content.
+  - **Politeness and scope:** Respect robots.txt, back off on overload, and cap redirects and response size. Keep worker access to internal network destinations disabled for untrusted URLs.
   - **Storage:** Raw HTML saved to S3; parsed text and links pushed to Kafka for search indexing.
 
 #### 3. Search Typeahead (Autocomplete)
-- **Problem Statement:** Provide real-time top-5 search completions as the user types, with latency $<50\text{ ms}$ at 50,000 QPS.
+- **Problem Statement:** Provide real-time top-5 search completions as the user types, with latency `<50 ms` at 50,000 QPS.
 - **Solution:**
   - **Prefix Trie Structure:** Store search phrases in a Trie. To avoid traversing subtrees at runtime, pre-compute and store the **Top-K search phrases directly inside each node**:
     ```text
@@ -719,37 +877,49 @@ CREATE TABLE ledger_entries (
     ```
   - **Offline Aggregation:** Log search queries to Kafka; a nightly Apache Spark/Flink job calculates query frequency and rebuilds the serialized Trie snapshots.
   - **Serving Layer:** In-memory Redis cache storing serialized Top-K results for hot prefixes (`prefix:ca -> ["cars", "cat"]`).
+  - **Freshness and failures:** Swap versioned snapshots atomically and retain the last good version when a rebuild fails. For trending queries, merge a small streaming overlay. Filter sensitive or low-frequency suggestions and separate results by locale.
 
 #### 4. Distributed Rate Limiter
-- **Problem Statement:** Protect downstream services from abuse by limiting users to $N$ requests per minute across a distributed cluster of microservices.
-- **Solution (Redis Lua Script - Sliding Window Counter):**
-  Atomic execution in Redis eliminates race conditions without distributed locks:
+- **Problem Statement:** Protect downstream services from abuse by limiting users to `N` requests per minute across a distributed cluster of microservices.
+- **Solution (Redis Lua Script - Sliding Window Log):**
+  The script counts and records requests atomically on one Redis 7+ primary. Use that node's time and a distinct member per admission attempt so multiple requests in one millisecond count separately. For high-cardinality or high-limit workloads, consider a token bucket or an approximate sliding-window counter to bound per-key memory.
 
 ```lua
 -- Redis Lua Script for Sliding Window Rate Limiting
 -- KEYS[1]: rate_limit:user_123
--- ARGV[1]: current_timestamp (milliseconds)
--- ARGV[2]: window_size_in_ms (60000)
--- ARGV[3]: max_requests (100)
+-- ARGV[1]: window_size_in_ms (60000)
+-- ARGV[2]: max_requests (100)
+-- ARGV[3]: unique admission attempt ID
 
 local key = KEYS[1]
-local now = tonumber(ARGV[1])
-local window = tonumber(ARGV[2])
-local limit = tonumber(ARGV[3])
+local time = redis.call('TIME')
+local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+local window = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
 local clear_before = now - window
 
 -- 1. Remove expired timestamps outside sliding window
-redis.call('ZREMRANGEBYSCORE', key, 0, clear_before)
+redis.call('ZREMRANGEBYSCORE', key, '-inf', clear_before)
 
 -- 2. Count requests in current window
 local current_requests = redis.call('ZCARD', key)
 
 if current_requests < limit then
     -- 3. Add current request timestamp
-    redis.call('ZADD', key, now, now)
+    redis.call('ZADD', key, now, ARGV[3])
     redis.call('PEXPIRE', key, window)
     return 1 -- Allowed
 else
     return 0 -- Rejected (HTTP 429 Too Many Requests)
 end
 ```
+
+- **Regional limits:** One primary gives an authoritative per-key decision but costs a network trip. Distributing a quota budget across regions lowers latency and isolates failures but either leaves capacity stranded or admits some excess during budget reallocation. Redis failover can lose recent admissions if replication is asynchronous.
+
+<a id="distributed-cache"></a>
+
+#### 5. Distributed Cache
+- **Problem Statement:** Serve 200,000 lookups/s for a read-heavy product catalog; tolerate brief staleness on browsing, not on checkout. With a 95% hit rate, the store sees about 10,000 lookups/s before retries. A cold cache could expose it to all 200,000.
+- **Design:** Expose `Get(key)`, `Set(key, value, ttl)`, and `Delete(key)`. Store durable state in the database, use cache-aside for browsing, and route keys with a versioned consistent-hash ring. Add a small local cache for exceptionally hot, safe-to-stale keys.
+- **Writes and membership:** Commit a catalog update to the database and publish a versioned invalidation. A node joining or leaving changes only some assignments; warm frequently used keys gradually rather than migrating all cached entries. If duplicating hot keys, apply the same invalidation/version rule to all copies.
+- **Failure path:** Coalesce concurrent fills, cap concurrent database reads, and serve bounded stale values or shed traffic when the cache is unavailable. Monitor hit rate by keyspace, p99 latency, evictions, and origin QPS. Checkout always reads authoritative stock and price.
